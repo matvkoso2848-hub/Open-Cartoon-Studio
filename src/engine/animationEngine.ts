@@ -1,0 +1,532 @@
+import * as THREE from 'three';
+import {
+  AnimationTrack,
+  BoneTransformData,
+  InterpolationMode,
+  Keyframe,
+  TransformData,
+  Vec3,
+  cloneBonePoses,
+  cloneBoneTransform,
+  cloneTransform,
+  roundNum,
+} from '../types/studio';
+
+// Reusable scratch math objects so timeline evaluation produces zero GC pressure per frame.
+const _eulerA = new THREE.Euler(0, 0, 0, 'XYZ');
+const _eulerB = new THREE.Euler(0, 0, 0, 'XYZ');
+const _eulerOut = new THREE.Euler(0, 0, 0, 'XYZ');
+const _quatA = new THREE.Quaternion();
+const _quatB = new THREE.Quaternion();
+const _quatOut = new THREE.Quaternion();
+
+const DEG_TO_RAD = Math.PI / 180;
+const RAD_TO_DEG = 180 / Math.PI;
+
+export function sortKeyframes(keyframes: Keyframe[]): Keyframe[] {
+  return [...keyframes].sort((a, b) => a.frame - b.frame);
+}
+
+/**
+ * Normalizes a keyframe's bone pose map, transparently supporting legacy V1 `rigPose`.
+ */
+function readKeyframeBonePoses(kf: Keyframe): Record<string, BoneTransformData> | undefined {
+  if (kf.bonePoses && Object.keys(kf.bonePoses).length > 0) {
+    return kf.bonePoses;
+  }
+  if (kf.rigPose && Object.keys(kf.rigPose).length > 0) {
+    const out: Record<string, BoneTransformData> = {};
+    for (const [boneName, rot] of Object.entries(kf.rigPose)) {
+      out[boneName] = { rotation: { ...rot } };
+    }
+    return out;
+  }
+  return undefined;
+}
+
+/**
+ * Applies easing factor for interpolation mode.
+ * Returns normalized progress t in [0, 1].
+ */
+function easeAlpha(t: number, mode: InterpolationMode): number {
+  const clamped = Math.max(0, Math.min(1, t));
+  switch (mode) {
+    case 'step':
+      return clamped < 1 ? 0 : 1;
+    case 'smooth':
+      // Cubic smoothstep (zero slope at endpoints for clean cartoon ease-in / ease-out)
+      return clamped * clamped * (3 - 2 * clamped);
+    case 'linear':
+    default:
+      return clamped;
+  }
+}
+
+function lerpVec3(a: Vec3, b: Vec3, alpha: number): Vec3 {
+  return {
+    x: roundNum(a.x + (b.x - a.x) * alpha, 4),
+    y: roundNum(a.y + (b.y - a.y) * alpha, 4),
+    z: roundNum(a.z + (b.z - a.z) * alpha, 4),
+  };
+}
+
+function slerpEulerDegrees(a: Vec3, b: Vec3, alpha: number): Vec3 {
+  _eulerA.set(a.x * DEG_TO_RAD, a.y * DEG_TO_RAD, a.z * DEG_TO_RAD, 'XYZ');
+  _eulerB.set(b.x * DEG_TO_RAD, b.y * DEG_TO_RAD, b.z * DEG_TO_RAD, 'XYZ');
+  _quatA.setFromEuler(_eulerA);
+  _quatB.setFromEuler(_eulerB);
+  _quatOut.slerpQuaternions(_quatA, _quatB, alpha);
+  _eulerOut.setFromQuaternion(_quatOut, 'XYZ');
+  return {
+    x: roundNum(_eulerOut.x * RAD_TO_DEG, 3),
+    y: roundNum(_eulerOut.y * RAD_TO_DEG, 3),
+    z: roundNum(_eulerOut.z * RAD_TO_DEG, 3),
+  };
+}
+
+export function interpolateTransforms(
+  a: TransformData,
+  b: TransformData,
+  rawT: number,
+  mode: InterpolationMode,
+): TransformData {
+  if (mode === 'step') {
+    return rawT >= 1 ? cloneTransform(b) : cloneTransform(a);
+  }
+  const alpha = easeAlpha(rawT, mode);
+  return {
+    position: lerpVec3(a.position, b.position, alpha),
+    rotation: slerpEulerDegrees(a.rotation, b.rotation, alpha),
+    scale: lerpVec3(a.scale, b.scale, alpha),
+  };
+}
+
+export function interpolateBoneTransforms(
+  a: BoneTransformData,
+  b: BoneTransformData,
+  rawT: number,
+  mode: InterpolationMode,
+): BoneTransformData {
+  if (mode === 'step') {
+    return rawT >= 1 ? cloneBoneTransform(b) : cloneBoneTransform(a);
+  }
+  const alpha = easeAlpha(rawT, mode);
+  const result: BoneTransformData = {
+    rotation: slerpEulerDegrees(a.rotation, b.rotation, alpha),
+  };
+  if (a.position && b.position) {
+    result.position = lerpVec3(a.position, b.position, alpha);
+  } else if (a.position) {
+    result.position = { ...a.position };
+  } else if (b.position) {
+    result.position = { ...b.position };
+  }
+  return result;
+}
+
+/**
+ * Evaluates a transform animation track at an exact (possibly fractional) frame.
+ * Returns null if the track has no keyframes.
+ */
+export function evaluateTrackAtFrame(
+  track: AnimationTrack | undefined,
+  frame: number,
+): TransformData | null {
+  if (!track || track.keyframes.length === 0) {
+    return null;
+  }
+
+  const keys = track.keyframes;
+  if (keys.length === 1 || frame <= keys[0].frame) {
+    return cloneTransform(keys[0].transform);
+  }
+
+  const last = keys[keys.length - 1];
+  if (frame >= last.frame) {
+    return cloneTransform(last.transform);
+  }
+
+  for (let i = 0; i < keys.length - 1; i++) {
+    const k0 = keys[i];
+    const k1 = keys[i + 1];
+    if (frame >= k0.frame && frame <= k1.frame) {
+      const span = k1.frame - k0.frame;
+      if (span <= 0) return cloneTransform(k1.transform);
+      const t = (frame - k0.frame) / span;
+      return interpolateTransforms(k0.transform, k1.transform, t, k0.interpolation);
+    }
+  }
+
+  return cloneTransform(last.transform);
+}
+
+/**
+ * Evaluates per-bone animated poses independently across keyframes that contain each bone.
+ * Bones without keyframes are omitted so the character's resting `bonePoses` remain undisturbed.
+ */
+export function evaluateBonePosesAtFrame(
+  track: AnimationTrack | undefined,
+  frame: number,
+): Record<string, BoneTransformData> | null {
+  if (!track || track.keyframes.length === 0) {
+    return null;
+  }
+
+  const boneNames = new Set<string>();
+  const kfBonesCache: Array<Record<string, BoneTransformData> | undefined> = [];
+  for (const kf of track.keyframes) {
+    const poses = readKeyframeBonePoses(kf);
+    kfBonesCache.push(poses);
+    if (poses) {
+      for (const name of Object.keys(poses)) {
+        boneNames.add(name);
+      }
+    }
+  }
+
+  if (boneNames.size === 0) {
+    return null;
+  }
+
+  const result: Record<string, BoneTransformData> = {};
+
+  for (const boneName of boneNames) {
+    let prevIdx = -1;
+    let nextIdx = -1;
+    let firstIdx = -1;
+    let lastIdx = -1;
+
+    for (let i = 0; i < track.keyframes.length; i++) {
+      const poses = kfBonesCache[i];
+      if (!poses || !(boneName in poses)) continue;
+      if (firstIdx === -1) firstIdx = i;
+      lastIdx = i;
+
+      const kfFrame = track.keyframes[i].frame;
+      if (kfFrame <= frame) {
+        prevIdx = i;
+      }
+      if (kfFrame >= frame && nextIdx === -1) {
+        nextIdx = i;
+      }
+    }
+
+    if (firstIdx === -1) continue;
+
+    if (prevIdx === -1) {
+      result[boneName] = cloneBoneTransform(kfBonesCache[firstIdx]![boneName]);
+      continue;
+    }
+    if (nextIdx === -1) {
+      result[boneName] = cloneBoneTransform(kfBonesCache[lastIdx]![boneName]);
+      continue;
+    }
+    if (prevIdx === nextIdx) {
+      result[boneName] = cloneBoneTransform(kfBonesCache[prevIdx]![boneName]);
+      continue;
+    }
+
+    const k0 = track.keyframes[prevIdx];
+    const k1 = track.keyframes[nextIdx];
+    const span = k1.frame - k0.frame;
+    if (span <= 0) {
+      result[boneName] = cloneBoneTransform(kfBonesCache[nextIdx]![boneName]);
+      continue;
+    }
+    const t = (frame - k0.frame) / span;
+    result[boneName] = interpolateBoneTransforms(
+      kfBonesCache[prevIdx]![boneName],
+      kfBonesCache[nextIdx]![boneName],
+      t,
+      k0.interpolation,
+    );
+  }
+
+  return Object.keys(result).length > 0 ? result : null;
+}
+
+/**
+ * Inserts or updates a keyframe at the rounded integer frame for a given object track.
+ * Preserves existing `bonePoses` at that frame unless explicit `bonePosesOverride` is supplied.
+ */
+export function upsertKeyframe(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string,
+  frame: number,
+  transform: TransformData,
+  interpolation: InterpolationMode,
+  bonePosesOverride?: Record<string, BoneTransformData>,
+): Record<string, AnimationTrack> {
+  const targetFrame = Math.max(0, Math.round(frame));
+  const existing = tracks[objectId] ?? {
+    objectId,
+    channel: 'transform' as const,
+    keyframes: [],
+  };
+
+  const prevAtFrame = existing.keyframes.find((k) => k.frame === targetFrame);
+  const nextBonePoses = bonePosesOverride
+    ? cloneBonePoses(bonePosesOverride)
+    : prevAtFrame
+      ? cloneBonePoses(readKeyframeBonePoses(prevAtFrame))
+      : undefined;
+
+  const nextKey: Keyframe = {
+    frame: targetFrame,
+    transform: cloneTransform(transform),
+    interpolation,
+    ...(nextBonePoses && Object.keys(nextBonePoses).length > 0
+      ? { bonePoses: nextBonePoses }
+      : {}),
+    ...(prevAtFrame?.morphWeights ? { morphWeights: prevAtFrame.morphWeights } : {}),
+  };
+
+  const filtered = existing.keyframes.filter((k) => k.frame !== targetFrame);
+  filtered.push(nextKey);
+
+  return {
+    ...tracks,
+    [objectId]: {
+      ...existing,
+      channel:
+        existing.channel === 'skeleton' || Boolean(nextBonePoses && Object.keys(nextBonePoses).length > 0)
+          ? 'skeleton'
+          : existing.channel,
+      keyframes: sortKeyframes(filtered),
+    },
+  };
+}
+
+/**
+ * Inserts or updates one or more bone poses at the given integer frame,
+ * keeping existing object transform and other bones at that frame intact.
+ */
+export function upsertBoneKeyframe(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string,
+  frame: number,
+  bonesToSet: Record<string, BoneTransformData>,
+  fallbackObjectTransform: TransformData,
+  interpolation: InterpolationMode,
+): Record<string, AnimationTrack> {
+  const targetFrame = Math.max(0, Math.round(frame));
+  const existing = tracks[objectId] ?? {
+    objectId,
+    channel: 'skeleton' as const,
+    keyframes: [],
+  };
+
+  const prevAtFrame = existing.keyframes.find((k) => k.frame === targetFrame);
+  const mergedBonePoses: Record<string, BoneTransformData> = {
+    ...(prevAtFrame ? cloneBonePoses(readKeyframeBonePoses(prevAtFrame)) : {}),
+  };
+  for (const [name, pose] of Object.entries(bonesToSet)) {
+    mergedBonePoses[name] = cloneBoneTransform(pose);
+  }
+
+  const nextTransform = prevAtFrame
+    ? cloneTransform(prevAtFrame.transform)
+    : cloneTransform(evaluateTrackAtFrame(existing, targetFrame) ?? fallbackObjectTransform);
+
+  const nextKey: Keyframe = {
+    frame: targetFrame,
+    transform: nextTransform,
+    interpolation: prevAtFrame?.interpolation ?? interpolation,
+    bonePoses: mergedBonePoses,
+    ...(prevAtFrame?.morphWeights ? { morphWeights: prevAtFrame.morphWeights } : {}),
+  };
+
+  const filtered = existing.keyframes.filter((k) => k.frame !== targetFrame);
+  filtered.push(nextKey);
+
+  return {
+    ...tracks,
+    [objectId]: {
+      ...existing,
+      channel: 'skeleton',
+      keyframes: sortKeyframes(filtered),
+    },
+  };
+}
+
+export function upsertSingleBoneKeyframe(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string,
+  frame: number,
+  boneName: string,
+  bonePose: BoneTransformData,
+  fallbackObjectTransform: TransformData,
+  interpolation: InterpolationMode,
+): Record<string, AnimationTrack> {
+  return upsertBoneKeyframe(
+    tracks,
+    objectId,
+    frame,
+    { [boneName]: bonePose },
+    fallbackObjectTransform,
+    interpolation,
+  );
+}
+
+/**
+ * Removes a single bone's keyframe entry at a given frame without deleting the entire keyframe
+ * if other bones remain at that frame.
+ */
+export function removeBoneKeyframe(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string,
+  frame: number,
+  boneName: string,
+): Record<string, AnimationTrack> {
+  const existing = tracks[objectId];
+  if (!existing) return tracks;
+
+  const targetFrame = Math.round(frame);
+  const nextKeys = existing.keyframes.map((k) => {
+    if (k.frame !== targetFrame) return k;
+    const poses = cloneBonePoses(readKeyframeBonePoses(k));
+    if (!poses || !(boneName in poses)) return k;
+    delete poses[boneName];
+    const remainingKeys = Object.keys(poses);
+    return {
+      frame: k.frame,
+      transform: k.transform,
+      interpolation: k.interpolation,
+      ...(remainingKeys.length > 0 ? { bonePoses: poses } : {}),
+      ...(k.morphWeights ? { morphWeights: k.morphWeights } : {}),
+    };
+  });
+
+  const stillHasBones = nextKeys.some((k) => {
+    const poses = readKeyframeBonePoses(k);
+    return Boolean(poses && Object.keys(poses).length > 0);
+  });
+
+  return {
+    ...tracks,
+    [objectId]: {
+      ...existing,
+      channel: stillHasBones ? 'skeleton' : 'transform',
+      keyframes: nextKeys,
+    },
+  };
+}
+
+export function removeKeyframe(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string,
+  frame: number,
+): Record<string, AnimationTrack> {
+  const existing = tracks[objectId];
+  if (!existing) return tracks;
+
+  const targetFrame = Math.round(frame);
+  const nextKeys = existing.keyframes.filter((k) => k.frame !== targetFrame);
+  if (nextKeys.length === 0) {
+    const nextTracks = { ...tracks };
+    delete nextTracks[objectId];
+    return nextTracks;
+  }
+
+  return {
+    ...tracks,
+    [objectId]: {
+      ...existing,
+      keyframes: nextKeys,
+    },
+  };
+}
+
+export function updateKeyframeInterpolation(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string,
+  frame: number,
+  interpolation: InterpolationMode,
+): Record<string, AnimationTrack> {
+  const existing = tracks[objectId];
+  if (!existing) return tracks;
+
+  const targetFrame = Math.round(frame);
+  const nextKeys = existing.keyframes.map((k) =>
+    k.frame === targetFrame ? { ...k, interpolation } : k,
+  );
+
+  return {
+    ...tracks,
+    [objectId]: {
+      ...existing,
+      keyframes: nextKeys,
+    },
+  };
+}
+
+export function countTotalKeyframes(tracks: Record<string, AnimationTrack>): number {
+  let total = 0;
+  for (const key of Object.keys(tracks)) {
+    total += tracks[key].keyframes.length;
+  }
+  return total;
+}
+
+export function hasKeyframeAtFrame(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string | null,
+  frame: number,
+): boolean {
+  if (!objectId) return false;
+  const track = tracks[objectId];
+  if (!track) return false;
+  const target = Math.round(frame);
+  return track.keyframes.some((k) => k.frame === target);
+}
+
+export function hasBoneKeyframeAtFrame(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string | null,
+  boneName: string | null,
+  frame: number,
+): boolean {
+  if (!objectId || !boneName) return false;
+  const track = tracks[objectId];
+  if (!track) return false;
+  const target = Math.round(frame);
+  const kf = track.keyframes.find((k) => k.frame === target);
+  if (!kf) return false;
+  const poses = readKeyframeBonePoses(kf);
+  return Boolean(poses && boneName in poses);
+}
+
+export function getBoneKeyframeFrames(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string | null,
+  boneName: string | null,
+): number[] {
+  if (!objectId || !boneName) return [];
+  const track = tracks[objectId];
+  if (!track) return [];
+  const frames: number[] = [];
+  for (const kf of track.keyframes) {
+    const poses = readKeyframeBonePoses(kf);
+    if (poses && boneName in poses) {
+      frames.push(kf.frame);
+    }
+  }
+  return frames;
+}
+
+export function getAllBoneKeyframeFrames(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string | null,
+): number[] {
+  if (!objectId) return [];
+  const track = tracks[objectId];
+  if (!track) return [];
+  const frames: number[] = [];
+  for (const kf of track.keyframes) {
+    const poses = readKeyframeBonePoses(kf);
+    if (poses && Object.keys(poses).length > 0) {
+      frames.push(kf.frame);
+    }
+  }
+  return frames;
+}

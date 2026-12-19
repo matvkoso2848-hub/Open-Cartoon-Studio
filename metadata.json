@@ -1,0 +1,6 @@
+{
+  "name": "Open Cartoon Studio",
+  "description": "Free, open-source 3D cartoon animation studio prototype with interactive Three.js viewport, GLB/GLTF import, keyframe timeline, and IndexedDB project persistence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,1544 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Box, Clapperboard, Layers, SlidersHorizontal, X } from 'lucide-react';
+import {
+  BoneTransformData,
+  CameraPreset,
+  IKChainId,
+  InterpolationMode,
+  MobilePanelTab,
+  PrimitiveKind,
+  RigInfo,
+  SceneObjectData,
+  StudioProject,
+  TimelineConfig,
+  ToastMessage,
+  TransformData,
+  TransformMode,
+  TransformSpace,
+  Vec3,
+  cloneBoneTransform,
+  cloneTransform,
+  createDefaultProject,
+  createId,
+  createIdentityTransform,
+} from './types/studio';
+import { SceneController } from './engine/sceneController';
+import {
+  evaluateBonePosesAtFrame,
+  evaluateTrackAtFrame,
+  hasBoneKeyframeAtFrame,
+  hasKeyframeAtFrame,
+  removeBoneKeyframe,
+  removeKeyframe,
+  updateKeyframeInterpolation,
+  upsertBoneKeyframe,
+  upsertKeyframe,
+  upsertSingleBoneKeyframe,
+} from './engine/animationEngine';
+import { HUMANOID_IK_CHAINS } from './engine/humanoidRig';
+import { parseGltfBuffer } from './engine/gltfManager';
+import {
+  exportProjectToJSON,
+  loadAssetBinary,
+  loadProject,
+  parseProjectJSON,
+  saveAssetBinary,
+  saveProject,
+} from './storage/projectStore';
+import { TopToolbar } from './components/TopToolbar';
+import { ViewportHUD } from './components/ViewportHUD';
+import { SceneHierarchy } from './components/SceneHierarchy';
+import { PropertiesPanel } from './components/PropertiesPanel';
+import { TimelinePanel } from './components/TimelinePanel';
+import { ProjectsModal } from './components/ProjectsModal';
+import { StudioToast } from './components/StudioToast';
+
+const PRIMITIVE_COLORS: Record<PrimitiveKind, string> = {
+  box: '#5a7fa6',
+  sphere: '#c87355',
+  cylinder: '#5a9a7d',
+};
+
+export default function App() {
+  const [project, setProject] = useState<StudioProject>(() => createDefaultProject());
+  const [selectedId, setSelectedId] = useState<string | null>('char_demo_humanoid');
+  const [currentFrame, setCurrentFrame] = useState<number>(0);
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [transformMode, setTransformMode] = useState<TransformMode>('translate');
+  const [transformSpace, setTransformSpace] = useState<TransformSpace>('world');
+  const [gridVisible, setGridVisible] = useState<boolean>(true);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState<boolean>(false);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [contextLost, setContextLost] = useState<boolean>(false);
+
+  // Panels & modals
+  const [leftPanelOpen, setLeftPanelOpen] = useState<boolean>(true);
+  const [rightPanelOpen, setRightPanelOpen] = useState<boolean>(true);
+  const [timelineCollapsed, setTimelineCollapsed] = useState<boolean>(false);
+  const [mobileTab, setMobileTab] = useState<MobilePanelTab>('viewport');
+  const [loadModalOpen, setLoadModalOpen] = useState<boolean>(false);
+  const [confirmNewOpen, setConfirmNewOpen] = useState<boolean>(false);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  // Version 0.2 Rigging State
+  const [rigInfos, setRigInfos] = useState<Record<string, RigInfo>>({});
+  const [selectedBoneName, setSelectedBoneName] = useState<string | null>(null);
+  const [inspectorTab, setInspectorTab] = useState<'object' | 'rig'>('object');
+  const [liveBonePose, setLiveBonePose] = useState<BoneTransformData | null>(null);
+
+  // Live preview transform (shows gizmo dragging or interpolated keyframe values smoothly)
+  const [livePreviewTransform, setLivePreviewTransform] = useState<TransformData | null>(null);
+
+  const canvasMountRef = useRef<HTMLDivElement>(null);
+  const controllerRef = useRef<SceneController | null>(null);
+  const projectRef = useRef<StudioProject>(project);
+  const selectedIdRef = useRef<string | null>(selectedId);
+  const selectedBoneRef = useRef<string | null>(selectedBoneName);
+  const rigInfosRef = useRef<Record<string, RigInfo>>(rigInfos);
+  const currentFrameRef = useRef<number>(currentFrame);
+  const isPlayingRef = useRef<boolean>(isPlaying);
+  const livePreviewRef = useRef<TransformData | null>(livePreviewTransform);
+  const toastSeqRef = useRef<number>(1);
+
+  projectRef.current = project;
+  selectedIdRef.current = selectedId;
+  selectedBoneRef.current = selectedBoneName;
+  rigInfosRef.current = rigInfos;
+  currentFrameRef.current = currentFrame;
+  isPlayingRef.current = isPlaying;
+  livePreviewRef.current = livePreviewTransform;
+
+  const pushToast = useCallback((kind: ToastMessage['kind'], message: string) => {
+    const id = toastSeqRef.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, kind, message }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+  }, []);
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const evaluateAllAtFrame = useCallback(
+    (
+      proj: StudioProject,
+      frame: number,
+    ): {
+      transforms: Record<string, TransformData>;
+      bonePoses: Record<string, Record<string, BoneTransformData> | null>;
+    } => {
+      const transforms: Record<string, TransformData> = {};
+      const bonePoses: Record<string, Record<string, BoneTransformData> | null> = {};
+      for (const obj of proj.objects) {
+        const track = proj.tracks[obj.id];
+        const evaluated = evaluateTrackAtFrame(track, frame);
+        transforms[obj.id] = evaluated ?? obj.transform;
+        bonePoses[obj.id] = evaluateBonePosesAtFrame(track, frame);
+      }
+      return { transforms, bonePoses };
+    },
+    [],
+  );
+
+  // Mount Three.js SceneController exactly once
+  useEffect(() => {
+    const mount = canvasMountRef.current;
+    if (!mount) return;
+
+    const controller = new SceneController(mount, {
+      onSelectObject: (objectId) => {
+        setSelectedId((prev) => {
+          if (prev !== objectId) {
+            setSelectedBoneName(null);
+            setLiveBonePose(null);
+          }
+          return objectId;
+        });
+        setLivePreviewTransform(null);
+      },
+      onSelectBone: (objectId, boneName) => {
+        setSelectedId(objectId);
+        setSelectedBoneName(boneName);
+        setLiveBonePose(null);
+        if (boneName) {
+          setInspectorTab('rig');
+          const boneMeta = rigInfosRef.current[objectId]?.bones.find((b) => b.name === boneName);
+          if (boneMeta && !boneMeta.canTranslate) {
+            setTransformMode((m) => (m === 'select' ? 'select' : 'rotate'));
+          } else {
+            setTransformMode((m) => (m === 'scale' ? 'rotate' : m));
+          }
+        }
+      },
+      onRigReady: (objectId, rigInfo) => {
+        setRigInfos((prev) => {
+          if (!rigInfo) {
+            if (!(objectId in prev)) return prev;
+            const next = { ...prev };
+            delete next[objectId];
+            return next;
+          }
+          return { ...prev, [objectId]: rigInfo };
+        });
+      },
+      onTransformChange: (objectId, transform, isFinal) => {
+        setLivePreviewTransform(transform);
+        if (isFinal) {
+          setIsPlaying(false);
+          const frame = Math.round(currentFrameRef.current);
+          setProject((prev) => {
+            const shouldUpdateKey = hasKeyframeAtFrame(prev.tracks, objectId, frame);
+            return {
+              ...prev,
+              objects: prev.objects.map((o) =>
+                o.id === objectId ? { ...o, transform: cloneTransform(transform) } : o,
+              ),
+              tracks: shouldUpdateKey
+                ? upsertKeyframe(
+                    prev.tracks,
+                    objectId,
+                    frame,
+                    transform,
+                    prev.tracks[objectId]?.keyframes.find((k) => k.frame === frame)
+                      ?.interpolation ?? prev.timeline.defaultInterpolation,
+                  )
+                : prev.tracks,
+            };
+          });
+          setHasUnsavedChanges(true);
+        }
+      },
+      onBoneTransformChange: (objectId, boneName, boneTransform, isFinal) => {
+        setLiveBonePose(boneTransform);
+        if (isFinal) {
+          setIsPlaying(false);
+          const frame = Math.round(currentFrameRef.current);
+          let switchedFromClip = false;
+          setProject((prev) => {
+            const targetObj = prev.objects.find((o) => o.id === objectId);
+            if (targetObj?.playEmbeddedClip) {
+              switchedFromClip = true;
+            }
+            const shouldUpdateBoneKey = hasBoneKeyframeAtFrame(
+              prev.tracks,
+              objectId,
+              boneName,
+              frame,
+            );
+            return {
+              ...prev,
+              objects: prev.objects.map((o) =>
+                o.id === objectId
+                  ? {
+                      ...o,
+                      playEmbeddedClip: false,
+                      bonePoses: {
+                        ...(o.bonePoses ?? {}),
+                        [boneName]: cloneBoneTransform(boneTransform),
+                      },
+                    }
+                  : o,
+              ),
+              tracks: shouldUpdateBoneKey
+                ? upsertSingleBoneKeyframe(
+                    prev.tracks,
+                    objectId,
+                    frame,
+                    boneName,
+                    boneTransform,
+                    targetObj?.transform ?? createIdentityTransform(),
+                    prev.timeline.defaultInterpolation,
+                  )
+                : prev.tracks,
+            };
+          });
+          if (switchedFromClip) {
+            pushToast('info', 'Switched GLTF model to manual pose mode.');
+          }
+          setHasUnsavedChanges(true);
+        }
+      },
+      onContextLost: (lost) => {
+        setContextLost(lost);
+        if (lost) {
+          pushToast('error', 'WebGL graphics context was interrupted. Waiting to restore...');
+        } else {
+          pushToast('info', 'WebGL graphics context restored.');
+        }
+      },
+      onAssetMetaUpdate: (objectId, meta) => {
+        if (!meta) return;
+        setProject((prev) => ({
+          ...prev,
+          objects: prev.objects.map((o) => (o.id === objectId ? { ...o, modelMeta: meta } : o)),
+        }));
+      },
+      onAssetLoadError: (_objectId, objectName, reason) => {
+        pushToast('error', `Could not restore "${objectName}": ${reason}`);
+      },
+    });
+
+    controllerRef.current = controller;
+
+    // Initial scene hydration
+    const initialProj = projectRef.current;
+    controller.syncObjects(initialProj.objects, async (assetId) => {
+      const rec = await loadAssetBinary(assetId);
+      return rec ? rec.data : null;
+    });
+    controller.setSelectedObject(selectedIdRef.current);
+    controller.setTransformMode('translate');
+
+    return () => {
+      controller.dispose();
+      controllerRef.current = null;
+    };
+  }, [pushToast]);
+
+  // Sync project objects into Three.js whenever objects list changes
+  useEffect(() => {
+    const controller = controllerRef.current;
+    if (!controller) return;
+    controller.syncObjects(project.objects, async (assetId) => {
+      const rec = await loadAssetBinary(assetId);
+      return rec ? rec.data : null;
+    });
+    // Re-apply evaluated poses for current frame after sync so animated objects & skeletons stay consistent
+    const evaluated = evaluateAllAtFrame(project, currentFrameRef.current);
+    const selId = selectedIdRef.current;
+    if (selId && livePreviewRef.current) {
+      evaluated.transforms[selId] = livePreviewRef.current;
+    }
+    const fps = Math.max(1, project.timeline.fps);
+    controller.applyTimelineTransforms(
+      evaluated.transforms,
+      currentFrameRef.current / fps,
+      evaluated.bonePoses,
+    );
+  }, [project.objects, project.tracks, project.timeline.fps, evaluateAllAtFrame]);
+
+  // Sync selection, bone selection, gizmo mode, space, and grid visibility
+  useEffect(() => {
+    if (selectedBoneName && selectedId) {
+      controllerRef.current?.setSelectedBone(selectedId, selectedBoneName);
+    } else {
+      controllerRef.current?.setSelectedObject(selectedId);
+    }
+  }, [selectedId, selectedBoneName]);
+
+  useEffect(() => {
+    controllerRef.current?.setTransformMode(transformMode);
+  }, [transformMode]);
+
+  useEffect(() => {
+    controllerRef.current?.setTransformSpace(transformSpace);
+  }, [transformSpace]);
+
+  useEffect(() => {
+    controllerRef.current?.setGridVisible(gridVisible);
+  }, [gridVisible]);
+
+  // Timeline playback RAF loop (Three.js updates at full frame rate; React UI readouts sync when integer frame changes for smooth Android performance)
+  useEffect(() => {
+    if (!isPlaying) return;
+
+    let rafId = 0;
+    let lastMs = performance.now();
+    let floatFrame = currentFrameRef.current;
+    let lastUiFrame = Math.round(floatFrame);
+
+    const tick = (now: number) => {
+      if (!isPlayingRef.current) return;
+      const dt = Math.min(0.1, Math.max(0, (now - lastMs) / 1000));
+      lastMs = now;
+
+      const proj = projectRef.current;
+      const fps = Math.max(1, proj.timeline.fps);
+      const duration = Math.max(1, proj.timeline.duration);
+
+      floatFrame += dt * fps;
+      if (floatFrame > duration) {
+        if (proj.timeline.loop) {
+          floatFrame = floatFrame % duration;
+        } else {
+          floatFrame = duration;
+          const endEval = evaluateAllAtFrame(proj, duration);
+          controllerRef.current?.applyTimelineTransforms(
+            endEval.transforms,
+            duration / fps,
+            endEval.bonePoses,
+          );
+          setCurrentFrame(duration);
+          const selIdEnd = selectedIdRef.current;
+          if (selIdEnd && endEval.transforms[selIdEnd] && proj.tracks[selIdEnd]) {
+            setLivePreviewTransform(endEval.transforms[selIdEnd]);
+          }
+          setLiveBonePose(null);
+          setIsPlaying(false);
+          return;
+        }
+      }
+
+      const evaluated = evaluateAllAtFrame(proj, floatFrame);
+      controllerRef.current?.applyTimelineTransforms(
+        evaluated.transforms,
+        floatFrame / fps,
+        evaluated.bonePoses,
+      );
+
+      const rounded = Math.round(floatFrame);
+      if (rounded !== lastUiFrame) {
+        lastUiFrame = rounded;
+        setCurrentFrame(rounded);
+        const selId = selectedIdRef.current;
+        if (selId && evaluated.transforms[selId] && proj.tracks[selId]) {
+          setLivePreviewTransform(evaluated.transforms[selId]);
+        }
+        setLiveBonePose(null);
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isPlaying, evaluateAllAtFrame]);
+
+  // Seek playhead smoothly (pauses active playback so manual scrubbing never fights RAF loop)
+  const handleSeekFrame = useCallback(
+    (frame: number) => {
+      if (isPlayingRef.current) {
+        setIsPlaying(false);
+      }
+      const proj = projectRef.current;
+      const clamped = Math.max(0, Math.min(proj.timeline.duration, frame));
+      setCurrentFrame(clamped);
+      const evaluated = evaluateAllAtFrame(proj, clamped);
+      const fps = Math.max(1, proj.timeline.fps);
+      controllerRef.current?.applyTimelineTransforms(
+        evaluated.transforms,
+        clamped / fps,
+        evaluated.bonePoses,
+      );
+
+      const selId = selectedIdRef.current;
+      if (selId && proj.tracks[selId] && evaluated.transforms[selId]) {
+        setLivePreviewTransform(evaluated.transforms[selId]);
+      } else {
+        setLivePreviewTransform(null);
+      }
+      setLiveBonePose(null);
+    },
+    [evaluateAllAtFrame],
+  );
+
+  // Add / Remove Keyframe (keyframes selected bone when a bone is active)
+  const handleKeyframeBone = useCallback(
+    (objectId: string, boneName: string) => {
+      const targetObj = projectRef.current.objects.find((o) => o.id === objectId);
+      if (!targetObj) return;
+      const frame = Math.round(currentFrameRef.current);
+      const livePose =
+        controllerRef.current?.getLiveBonePose(objectId, boneName) ??
+        targetObj.bonePoses?.[boneName] ??
+        controllerRef.current?.getBoneRestPose(objectId, boneName) ?? {
+          rotation: { x: 0, y: 0, z: 0 },
+        };
+      const mode = projectRef.current.timeline.defaultInterpolation;
+      const switchedFromClip = Boolean(targetObj.playEmbeddedClip);
+
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) =>
+          o.id === objectId
+            ? {
+                ...o,
+                playEmbeddedClip: false,
+                bonePoses: {
+                  ...(o.bonePoses ?? {}),
+                  [boneName]: cloneBoneTransform(livePose),
+                },
+              }
+            : o,
+        ),
+        tracks: upsertSingleBoneKeyframe(
+          prev.tracks,
+          objectId,
+          frame,
+          boneName,
+          livePose,
+          targetObj.transform,
+          mode,
+        ),
+      }));
+      setHasUnsavedChanges(true);
+      pushToast(
+        'success',
+        switchedFromClip
+          ? `Keyframed ${boneName} at F${frame} (switched to manual pose mode).`
+          : `Keyframed ${boneName} at frame ${frame}.`,
+      );
+    },
+    [pushToast],
+  );
+
+  const handleRemoveBoneKeyframe = useCallback(
+    (objectId: string, boneName: string, frameOverride?: number) => {
+      const frame = Math.round(frameOverride ?? currentFrameRef.current);
+      setLiveBonePose(null);
+      setProject((prev) => {
+        const nextTracks = removeBoneKeyframe(prev.tracks, objectId, frame, boneName);
+        const nextProj = { ...prev, tracks: nextTracks };
+        const evaluated = evaluateAllAtFrame(nextProj, currentFrameRef.current);
+        controllerRef.current?.applyTimelineTransforms(
+          evaluated.transforms,
+          currentFrameRef.current / Math.max(1, nextProj.timeline.fps),
+          evaluated.bonePoses,
+        );
+        return nextProj;
+      });
+      setHasUnsavedChanges(true);
+    },
+    [evaluateAllAtFrame],
+  );
+
+  const handleAddKeyframe = useCallback(() => {
+    const selId = selectedIdRef.current;
+    if (!selId) {
+      pushToast('info', 'Select an object before adding a keyframe.');
+      return;
+    }
+    const selBone = selectedBoneRef.current;
+    if (selBone) {
+      handleKeyframeBone(selId, selBone);
+      return;
+    }
+    const targetObj = projectRef.current.objects.find((o) => o.id === selId);
+    if (!targetObj) return;
+
+    const frame = Math.round(currentFrameRef.current);
+    const live = controllerRef.current?.getLiveTransform(selId) ?? targetObj.transform;
+    const mode = projectRef.current.timeline.defaultInterpolation;
+
+    setProject((prev) => ({
+      ...prev,
+      objects: prev.objects.map((o) =>
+        o.id === selId ? { ...o, transform: cloneTransform(live) } : o,
+      ),
+      tracks: upsertKeyframe(prev.tracks, selId, frame, live, mode),
+    }));
+    setHasUnsavedChanges(true);
+    pushToast('success', `Keyframe saved for ${targetObj.name} at frame ${frame}.`);
+  }, [pushToast, handleKeyframeBone]);
+
+  const handleRemoveKeyframe = useCallback(
+    (frameOverride?: number) => {
+      const selId = selectedIdRef.current;
+      if (!selId) return;
+      const frame = Math.round(frameOverride ?? currentFrameRef.current);
+      setLivePreviewTransform(null);
+      setLiveBonePose(null);
+      setProject((prev) => {
+        const nextTracks = removeKeyframe(prev.tracks, selId, frame);
+        const nextProj = { ...prev, tracks: nextTracks };
+        const evaluated = evaluateAllAtFrame(nextProj, currentFrameRef.current);
+        controllerRef.current?.applyTimelineTransforms(
+          evaluated.transforms,
+          currentFrameRef.current / Math.max(1, nextProj.timeline.fps),
+          evaluated.bonePoses,
+        );
+        return nextProj;
+      });
+      setHasUnsavedChanges(true);
+    },
+    [evaluateAllAtFrame],
+  );
+
+  const handleChangeInterpolation = useCallback(
+    (mode: InterpolationMode) => {
+      const selId = selectedIdRef.current;
+      const frame = Math.round(currentFrameRef.current);
+      setLivePreviewTransform(null);
+      setLiveBonePose(null);
+      setProject((prev) => {
+        const nextTracks =
+          selId && hasKeyframeAtFrame(prev.tracks, selId, frame)
+            ? updateKeyframeInterpolation(prev.tracks, selId, frame, mode)
+            : prev.tracks;
+        const nextProj = {
+          ...prev,
+          timeline: { ...prev.timeline, defaultInterpolation: mode },
+          tracks: nextTracks,
+        };
+        const evaluated = evaluateAllAtFrame(nextProj, currentFrameRef.current);
+        controllerRef.current?.applyTimelineTransforms(
+          evaluated.transforms,
+          currentFrameRef.current / Math.max(1, nextProj.timeline.fps),
+          evaluated.bonePoses,
+        );
+        return nextProj;
+      });
+      setHasUnsavedChanges(true);
+    },
+    [evaluateAllAtFrame],
+  );
+
+  // Scene Object Actions
+  const handleUpdateName = useCallback((id: string, name: string) => {
+    setProject((prev) => ({
+      ...prev,
+      objects: prev.objects.map((o) => (o.id === id ? { ...o, name } : o)),
+    }));
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleUpdateTransform = useCallback((id: string, transform: TransformData) => {
+    setIsPlaying(false);
+    setLivePreviewTransform(transform);
+    const frame = Math.round(currentFrameRef.current);
+    setProject((prev) => {
+      const shouldUpdateKey = hasKeyframeAtFrame(prev.tracks, id, frame);
+      return {
+        ...prev,
+        objects: prev.objects.map((o) =>
+          o.id === id ? { ...o, transform: cloneTransform(transform) } : o,
+        ),
+        tracks: shouldUpdateKey
+          ? upsertKeyframe(
+              prev.tracks,
+              id,
+              frame,
+              transform,
+              prev.tracks[id]?.keyframes.find((k) => k.frame === frame)?.interpolation ??
+                prev.timeline.defaultInterpolation,
+            )
+          : prev.tracks,
+      };
+    });
+    controllerRef.current?.applyTimelineTransforms(
+      { [id]: transform },
+      currentFrameRef.current / Math.max(1, projectRef.current.timeline.fps),
+    );
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleResetTransform = useCallback((id: string) => {
+    handleUpdateTransform(id, createIdentityTransform());
+  }, [handleUpdateTransform]);
+
+  const handleUpdateColor = useCallback((id: string, color: string) => {
+    setProject((prev) => ({
+      ...prev,
+      objects: prev.objects.map((o) => (o.id === id ? { ...o, color } : o)),
+    }));
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleUpdateEmbeddedClip = useCallback(
+    (id: string, clipName: string | null, play: boolean) => {
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) =>
+          o.id === id ? { ...o, activeClipName: clipName, playEmbeddedClip: play } : o,
+        ),
+      }));
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  const handleToggleVisibility = useCallback((id: string) => {
+    setProject((prev) => ({
+      ...prev,
+      objects: prev.objects.map((o) => (o.id === id ? { ...o, visible: !o.visible } : o)),
+    }));
+    setHasUnsavedChanges(true);
+  }, []);
+
+  // Version 0.2 Rigging & IK Handlers
+  const handleSelectBone = useCallback((boneName: string | null) => {
+    setSelectedBoneName(boneName);
+    setLiveBonePose(null);
+    const selId = selectedIdRef.current;
+    if (boneName && selId) {
+      const boneMeta = rigInfosRef.current[selId]?.bones.find((b) => b.name === boneName);
+      if (boneMeta && !boneMeta.canTranslate) {
+        setTransformMode((m) => (m === 'select' ? 'select' : 'rotate'));
+      } else {
+        setTransformMode((m) => (m === 'scale' ? 'rotate' : m));
+      }
+    }
+  }, []);
+
+  const handleToggleSkeleton = useCallback((objectId: string) => {
+    setProject((prev) => ({
+      ...prev,
+      objects: prev.objects.map((o) => {
+        if (o.id !== objectId) return o;
+        const nextVal = !o.showSkeleton;
+        controllerRef.current?.setSkeletonVisible(objectId, nextVal);
+        return { ...o, showSkeleton: nextVal };
+      }),
+    }));
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleUpdateBonePose = useCallback(
+    (objectId: string, boneName: string, pose: BoneTransformData) => {
+      setIsPlaying(false);
+      setLiveBonePose(pose);
+      controllerRef.current?.setBonePoseImmediate(objectId, boneName, pose);
+      const frame = Math.round(currentFrameRef.current);
+      setProject((prev) => {
+        const targetObj = prev.objects.find((o) => o.id === objectId);
+        const shouldUpdateBoneKey = hasBoneKeyframeAtFrame(
+          prev.tracks,
+          objectId,
+          boneName,
+          frame,
+        );
+        return {
+          ...prev,
+          objects: prev.objects.map((o) =>
+            o.id === objectId
+              ? {
+                  ...o,
+                  playEmbeddedClip: false,
+                  bonePoses: {
+                    ...(o.bonePoses ?? {}),
+                    [boneName]: cloneBoneTransform(pose),
+                  },
+                }
+              : o,
+          ),
+          tracks: shouldUpdateBoneKey
+            ? upsertSingleBoneKeyframe(
+                prev.tracks,
+                objectId,
+                frame,
+                boneName,
+                pose,
+                targetObj?.transform ?? createIdentityTransform(),
+                prev.timeline.defaultInterpolation,
+              )
+            : prev.tracks,
+        };
+      });
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  const handleResetBone = useCallback(
+    (objectId: string, boneName: string) => {
+      const rest = controllerRef.current?.getBoneRestPose(objectId, boneName);
+      if (!rest) return;
+      handleUpdateBonePose(objectId, boneName, rest);
+      pushToast('info', `Reset ${boneName} to rest pose.`);
+    },
+    [handleUpdateBonePose, pushToast],
+  );
+
+  const handleResetAllBones = useCallback(
+    (objectId: string) => {
+      setIsPlaying(false);
+      setLiveBonePose(null);
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) =>
+          o.id === objectId
+            ? { ...o, bonePoses: undefined, ikTargets: undefined }
+            : o,
+        ),
+      }));
+      setHasUnsavedChanges(true);
+      pushToast('info', 'Reset character pose to rest.');
+    },
+    [pushToast],
+  );
+
+  const handleToggleIKChain = useCallback(
+    (objectId: string, chainId: IKChainId, enabled: boolean) => {
+      setIsPlaying(false);
+      const currentEnd = enabled
+        ? controllerRef.current?.getChainEndPosition(objectId, chainId)
+        : null;
+      const def = HUMANOID_IK_CHAINS[chainId];
+
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) => {
+          if (o.id !== objectId) return o;
+          const prevTarget = o.ikTargets?.[chainId]?.target ?? def.defaultTarget;
+          return {
+            ...o,
+            showSkeleton: enabled ? true : o.showSkeleton,
+            ikTargets: {
+              ...(o.ikTargets ?? {}),
+              [chainId]: {
+                chainId,
+                enabled,
+                target: currentEnd ?? prevTarget,
+              },
+            },
+          };
+        }),
+      }));
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  const handleUpdateIKTarget = useCallback(
+    (objectId: string, chainId: IKChainId, target: Vec3) => {
+      setIsPlaying(false);
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) => {
+          if (o.id !== objectId) return o;
+          return {
+            ...o,
+            ikTargets: {
+              ...(o.ikTargets ?? {}),
+              [chainId]: {
+                chainId,
+                enabled: o.ikTargets?.[chainId]?.enabled ?? true,
+                target: { ...target },
+              },
+            },
+          };
+        }),
+      }));
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  const handleBakeIKChain = useCallback(
+    (objectId: string, chainId: IKChainId) => {
+      const targetObj = projectRef.current.objects.find((o) => o.id === objectId);
+      const ikData = targetObj?.ikTargets?.[chainId];
+      if (!targetObj || !ikData) return;
+      const solved = controllerRef.current?.solveAndReadIKPose(objectId, chainId, ikData);
+      if (!solved) return;
+
+      const frame = Math.round(currentFrameRef.current);
+      const mode = projectRef.current.timeline.defaultInterpolation;
+
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) =>
+          o.id === objectId
+            ? {
+                ...o,
+                bonePoses: {
+                  ...(o.bonePoses ?? {}),
+                  ...solved,
+                },
+                ikTargets: {
+                  ...(o.ikTargets ?? {}),
+                  [chainId]: {
+                    ...ikData,
+                    enabled: false,
+                  },
+                },
+              }
+            : o,
+        ),
+        tracks: upsertBoneKeyframe(
+          prev.tracks,
+          objectId,
+          frame,
+          solved,
+          targetObj.transform,
+          mode,
+        ),
+      }));
+      setHasUnsavedChanges(true);
+      pushToast('success', `Baked ${HUMANOID_IK_CHAINS[chainId].label} IK pose at frame ${frame}.`);
+    },
+    [pushToast],
+  );
+
+  const handleDeleteObject = useCallback(
+    (id: string) => {
+      setProject((prev) => {
+        const nextTracks = { ...prev.tracks };
+        delete nextTracks[id];
+        return {
+          ...prev,
+          objects: prev.objects.filter((o) => o.id !== id),
+          tracks: nextTracks,
+        };
+      });
+      setSelectedId((prev) => (prev === id ? null : prev));
+      setSelectedBoneName(null);
+      setLiveBonePose(null);
+      setLivePreviewTransform(null);
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  const handleAddHumanoid = useCallback(() => {
+    const count = projectRef.current.objects.filter((o) => o.kind === 'humanoid').length;
+    const offset = count * 1.15;
+    const newObj: SceneObjectData = {
+      id: createId('char'),
+      name: count === 0 ? 'Sample Humanoid' : `Humanoid ${count + 1}`,
+      kind: 'humanoid',
+      visible: true,
+      showSkeleton: true,
+      transform: {
+        position: { x: offset, y: 0, z: 0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+      },
+      color: count % 2 === 0 ? '#e07a3f' : '#4f8fd4',
+    };
+    setProject((prev) => ({ ...prev, objects: [...prev.objects, newObj] }));
+    setSelectedId(newObj.id);
+    setSelectedBoneName(null);
+    setLiveBonePose(null);
+    setLivePreviewTransform(null);
+    setHasUnsavedChanges(true);
+    pushToast('success', `Added rigged ${newObj.name} (20 bones).`);
+  }, [pushToast]);
+
+  const handleAddPrimitive = useCallback(
+    (kind: PrimitiveKind) => {
+      const count = projectRef.current.objects.filter((o) => o.kind === kind).length;
+      const label = kind === 'box' ? 'Box' : kind === 'sphere' ? 'Sphere' : 'Cylinder';
+      const newObj: SceneObjectData = {
+        id: createId(kind),
+        name: count === 0 ? label : `${label} ${count + 1}`,
+        kind,
+        visible: true,
+        transform: {
+          position: { x: (Math.random() - 0.5) * 2.5, y: 0, z: (Math.random() - 0.5) * 2 },
+          rotation: { x: 0, y: 0, z: 0 },
+          scale: { x: 1, y: 1, z: 1 },
+        },
+        color: PRIMITIVE_COLORS[kind],
+      };
+      setProject((prev) => ({ ...prev, objects: [...prev.objects, newObj] }));
+      setSelectedId(newObj.id);
+      setLivePreviewTransform(null);
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  // Import GLB / GLTF 3D model
+  const handleImportModelFile = useCallback(
+    async (file: File) => {
+      const lower = file.name.toLowerCase();
+      if (!lower.endsWith('.glb') && !lower.endsWith('.gltf')) {
+        pushToast('error', 'Unsupported format. Choose a .glb or .gltf file.');
+        return;
+      }
+
+      try {
+        const buffer = await file.arrayBuffer();
+        const objectId = createId('gltf');
+        const loaded = await parseGltfBuffer(buffer, file.name, objectId);
+        const assetId = createId('asset');
+
+        let storedInIdb = true;
+        try {
+          await saveAssetBinary({
+            id: assetId,
+            fileName: file.name,
+            mimeType: file.type || 'model/gltf-binary',
+            data: buffer,
+            createdAt: new Date().toISOString(),
+          });
+        } catch (storageErr) {
+          storedInIdb = false;
+          console.warn('Could not persist GLTF binary in IndexedDB:', storageErr);
+        }
+
+        const cleanName = file.name.replace(/\.(glb|gltf)$/i, '') || 'Imported Model';
+        const newObj: SceneObjectData = {
+          id: objectId,
+          name: cleanName,
+          kind: 'gltf',
+          visible: true,
+          transform: createIdentityTransform(),
+          color: '#ffffff',
+          assetId: storedInIdb ? assetId : undefined,
+          modelMeta: loaded.meta,
+          activeClipName: loaded.meta.embeddedAnimations[0] ?? null,
+          playEmbeddedClip: loaded.meta.embeddedAnimations.length > 0,
+          showSkeleton: Boolean(loaded.meta.hasSkeleton),
+        };
+
+        // Mount immediately into Three.js without parsing twice
+        controllerRef.current?.mountParsedGltf(newObj, loaded.root, loaded.clips);
+
+        setProject((prev) => ({ ...prev, objects: [...prev.objects, newObj] }));
+        setSelectedId(newObj.id);
+        setSelectedBoneName(null);
+        setLiveBonePose(null);
+        setLivePreviewTransform(null);
+        setHasUnsavedChanges(true);
+        if (loaded.meta.hasSkeleton) {
+          setInspectorTab('rig');
+        }
+
+        window.setTimeout(() => controllerRef.current?.focusSelected(), 50);
+
+        const rigSummary =
+          loaded.meta.hasSkeleton && (loaded.meta.boneCount ?? 0) > 0
+            ? `, ${loaded.meta.boneCount} bones`
+            : '';
+
+        if (storedInIdb) {
+          pushToast(
+            'success',
+            `Imported ${file.name} (${loaded.meta.triangleCount.toLocaleString()} tris${rigSummary}).`,
+          );
+        } else {
+          pushToast(
+            'info',
+            `Imported ${file.name} for this session (could not cache binary in IndexedDB).`,
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to load GLB/GLTF file.';
+        pushToast('error', msg);
+      }
+    },
+    [pushToast],
+  );
+
+  // Project Persistence Controls
+  const performNewProject = useCallback(() => {
+    const fresh = createDefaultProject();
+    setIsPlaying(false);
+    setProject(fresh);
+    setSelectedId('char_demo_humanoid');
+    setSelectedBoneName(null);
+    setLiveBonePose(null);
+    setCurrentFrame(0);
+    setLivePreviewTransform(null);
+    setHasUnsavedChanges(false);
+    setConfirmNewOpen(false);
+    window.setTimeout(() => controllerRef.current?.setCameraPreset('perspective'), 30);
+    pushToast('info', 'Created a new project.');
+  }, [pushToast]);
+
+  const handleRequestNewProject = useCallback(() => {
+    if (hasUnsavedChanges) {
+      setConfirmNewOpen(true);
+    } else {
+      performNewProject();
+    }
+  }, [hasUnsavedChanges, performNewProject]);
+
+  const handleSaveProject = useCallback(async () => {
+    setIsSaving(true);
+    try {
+      const saved = await saveProject(projectRef.current);
+      setProject(saved);
+      setHasUnsavedChanges(false);
+      pushToast('success', `Saved "${saved.name}" to browser IndexedDB.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save project to IndexedDB.';
+      pushToast('error', msg);
+    } finally {
+      setIsSaving(false);
+    }
+  }, [pushToast]);
+
+  const handleLoadProjectById = useCallback(
+    async (projectId: string) => {
+      try {
+        const loaded = await loadProject(projectId);
+        setIsPlaying(false);
+        setProject(loaded);
+        setSelectedId(loaded.objects[0]?.id ?? null);
+        setSelectedBoneName(null);
+        setLiveBonePose(null);
+        setCurrentFrame(0);
+        setLivePreviewTransform(null);
+        setHasUnsavedChanges(false);
+        pushToast('success', `Loaded "${loaded.name}".`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to load saved project.';
+        pushToast('error', msg);
+      }
+    },
+    [pushToast],
+  );
+
+  const handleExportJSON = useCallback(() => {
+    try {
+      exportProjectToJSON(projectRef.current);
+      pushToast('success', `Exported "${projectRef.current.name}" as JSON.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to export scene JSON.';
+      pushToast('error', msg);
+    }
+  }, [pushToast]);
+
+  const handleImportProjectJSON = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = parseProjectJSON(text);
+        setIsPlaying(false);
+        setProject(parsed);
+        setSelectedId(parsed.objects[0]?.id ?? null);
+        setCurrentFrame(0);
+        setLivePreviewTransform(null);
+        setHasUnsavedChanges(true);
+
+        const gltfCount = parsed.objects.filter((o) => o.kind === 'gltf').length;
+        if (gltfCount > 0) {
+          pushToast(
+            'info',
+            `Opened "${parsed.name}". Note: JSON stores scene & keyframes; GLB/GLTF meshes only load if cached in this browser.`,
+          );
+        } else {
+          pushToast('success', `Opened JSON scene "${parsed.name}".`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to import project JSON.';
+        pushToast('error', msg);
+      }
+    },
+    [pushToast],
+  );
+
+  const handleUpdateTimeline = useCallback((patch: Partial<TimelineConfig>) => {
+    setProject((prev) => {
+      const nextTimeline = { ...prev.timeline, ...patch };
+      if (currentFrameRef.current > nextTimeline.duration) {
+        setCurrentFrame(nextTimeline.duration);
+      }
+      return { ...prev, timeline: nextTimeline };
+    });
+    setHasUnsavedChanges(true);
+  }, []);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLoadModalOpen(false);
+        setConfirmNewOpen(false);
+        return;
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if (e.metaKey || e.ctrlKey || e.altKey) {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          handleSaveProject();
+        }
+        return;
+      }
+
+      switch (e.key.toLowerCase()) {
+        case 'q':
+          setTransformMode('select');
+          break;
+        case 'w':
+          setTransformMode('translate');
+          break;
+        case 'e':
+          setTransformMode('rotate');
+          break;
+        case 'r':
+          setTransformMode('scale');
+          break;
+        case 'f':
+          controllerRef.current?.focusSelected();
+          break;
+        case 'k':
+          handleAddKeyframe();
+          break;
+        case ' ':
+          e.preventDefault();
+          setIsPlaying((p) => !p);
+          break;
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleAddKeyframe, handleSaveProject]);
+
+  // Derived selected object & active display transform
+  const selectedObject = useMemo(
+    () => project.objects.find((o) => o.id === selectedId) ?? null,
+    [project.objects, selectedId],
+  );
+
+  const selectedTrack = selectedId ? project.tracks[selectedId] : undefined;
+  const roundedFrame = Math.round(currentFrame);
+  const hasKeyAtCurrent = hasKeyframeAtFrame(project.tracks, selectedId, roundedFrame);
+  const hasBoneKeyAtCurrent = hasBoneKeyframeAtFrame(
+    project.tracks,
+    selectedId,
+    selectedBoneName,
+    roundedFrame,
+  );
+  const timelineHasKey = selectedBoneName ? hasBoneKeyAtCurrent : hasKeyAtCurrent;
+  const handleTimelineRemoveKey = useCallback(() => {
+    if (selectedIdRef.current && selectedBoneRef.current) {
+      handleRemoveBoneKeyframe(
+        selectedIdRef.current,
+        selectedBoneRef.current,
+        Math.round(currentFrameRef.current),
+      );
+      return;
+    }
+    handleRemoveKeyframe();
+  }, [handleRemoveBoneKeyframe, handleRemoveKeyframe]);
+
+  const activeInterpolation: InterpolationMode = useMemo(() => {
+    const kf = selectedTrack?.keyframes.find((k) => k.frame === roundedFrame);
+    return kf?.interpolation ?? project.timeline.defaultInterpolation;
+  }, [selectedTrack, roundedFrame, project.timeline.defaultInterpolation]);
+
+  const displayTransform: TransformData | null = useMemo(() => {
+    if (!selectedObject) return null;
+    if (livePreviewTransform) return livePreviewTransform;
+    if (selectedTrack) {
+      const evaluated = evaluateTrackAtFrame(selectedTrack, currentFrame);
+      if (evaluated) return evaluated;
+    }
+    return selectedObject.transform;
+  }, [selectedObject, livePreviewTransform, selectedTrack, currentFrame]);
+
+  const selectedRigInfo: RigInfo | null = selectedId ? rigInfos[selectedId] ?? null : null;
+
+  const selectedBonePose: BoneTransformData | null = useMemo(() => {
+    if (!selectedObject || !selectedBoneName || !selectedRigInfo) return null;
+    if (liveBonePose) return liveBonePose;
+    const boneInfo = selectedRigInfo.bones.find((b) => b.name === selectedBoneName);
+    if (!boneInfo) return null;
+
+    if (selectedTrack) {
+      const animated = evaluateBonePosesAtFrame(selectedTrack, currentFrame);
+      if (animated && animated[selectedBoneName]) {
+        return animated[selectedBoneName];
+      }
+    }
+    if (selectedObject.bonePoses?.[selectedBoneName]) {
+      return selectedObject.bonePoses[selectedBoneName];
+    }
+    return {
+      rotation: { ...boneInfo.restRotation },
+      ...(boneInfo.canTranslate ? { position: { ...boneInfo.restPosition } } : {}),
+    };
+  }, [selectedObject, selectedBoneName, selectedRigInfo, liveBonePose, selectedTrack, currentFrame]);
+
+  const sharedInspectorProps = {
+    selectedObject,
+    displayTransform,
+    track: selectedTrack,
+    tracks: project.tracks,
+    currentFrame,
+    hasKeyAtCurrentFrame: hasKeyAtCurrent,
+    onUpdateName: handleUpdateName,
+    onUpdateTransform: handleUpdateTransform,
+    onResetTransform: handleResetTransform,
+    onUpdateColor: handleUpdateColor,
+    onDeleteObject: handleDeleteObject,
+    onAddKeyframe: handleAddKeyframe,
+    onRemoveKeyframe: handleRemoveKeyframe,
+    onJumpToFrame: (f: number) => handleSeekFrame(f),
+    onUpdateEmbeddedClip: handleUpdateEmbeddedClip,
+    inspectorTab,
+    onChangeInspectorTab: setInspectorTab,
+    rigInfo: selectedRigInfo,
+    selectedBoneName,
+    selectedBonePose,
+    onSelectBone: handleSelectBone,
+    onToggleSkeleton: handleToggleSkeleton,
+    onUpdateBonePose: handleUpdateBonePose,
+    onResetBone: handleResetBone,
+    onResetAllBones: handleResetAllBones,
+    onKeyframeBone: handleKeyframeBone,
+    onRemoveBoneKeyframe: handleRemoveBoneKeyframe,
+    onToggleIKChain: handleToggleIKChain,
+    onUpdateIKTarget: handleUpdateIKTarget,
+    onBakeIKChain: handleBakeIKChain,
+  };
+
+  return (
+    <div className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-[#121418] text-[#e8eaee]">
+      {/* Top Toolbar */}
+      <TopToolbar
+        projectName={project.name}
+        onProjectNameChange={(name) => {
+          setProject((prev) => ({ ...prev, name }));
+          setHasUnsavedChanges(true);
+        }}
+        hasUnsavedChanges={hasUnsavedChanges}
+        isSaving={isSaving}
+        onNewProject={handleRequestNewProject}
+        onSaveProject={handleSaveProject}
+        onOpenLoadModal={() => setLoadModalOpen(true)}
+        onExportJSON={handleExportJSON}
+        onImportModelFile={handleImportModelFile}
+        onImportProjectJSON={handleImportProjectJSON}
+        leftPanelOpen={leftPanelOpen}
+        rightPanelOpen={rightPanelOpen}
+        onToggleLeftPanel={() => setLeftPanelOpen((v) => !v)}
+        onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
+      />
+
+      {/* Middle Studio Workspace */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {/* Desktop Left Scene Hierarchy Panel */}
+        {leftPanelOpen && (
+          <aside className="hidden w-56 shrink-0 border-r border-[#2c313d] md:block lg:w-60">
+            <SceneHierarchy
+              objects={project.objects}
+              selectedId={selectedId}
+              onSelect={(id) => {
+                setSelectedId(id);
+                setSelectedBoneName(null);
+                setLiveBonePose(null);
+                setLivePreviewTransform(null);
+              }}
+              onToggleVisibility={handleToggleVisibility}
+              onDelete={handleDeleteObject}
+              onAddHumanoid={handleAddHumanoid}
+              onAddPrimitive={handleAddPrimitive}
+              onImportModelFile={handleImportModelFile}
+            />
+          </aside>
+        )}
+
+        {/* Main 3D Viewport (Dedicated isolated mount ref) */}
+        <main className="relative min-h-0 min-w-0 flex-1 bg-[#171a21]">
+          <div ref={canvasMountRef} className="h-full w-full" />
+
+          <ViewportHUD
+            transformMode={transformMode}
+            onTransformModeChange={setTransformMode}
+            transformSpace={transformSpace}
+            onToggleSpace={() =>
+              setTransformSpace((s) => (s === 'world' ? 'local' : 'world'))
+            }
+            gridVisible={gridVisible}
+            onToggleGrid={() => setGridVisible((g) => !g)}
+            onCameraPreset={(preset: CameraPreset) =>
+              controllerRef.current?.setCameraPreset(preset)
+            }
+            onFocusSelected={() => controllerRef.current?.focusSelected()}
+            hasRig={Boolean(selectedRigInfo && selectedRigInfo.boneCount > 0)}
+            showSkeleton={Boolean(selectedObject?.showSkeleton)}
+            onToggleSkeleton={
+              selectedObject ? () => handleToggleSkeleton(selectedObject.id) : undefined
+            }
+            selectedBoneName={selectedBoneName}
+            onClearBone={() => handleSelectBone(null)}
+          />
+
+          {contextLost && (
+            <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[#121418]/90 px-4 text-center">
+              <div className="max-w-xs rounded-lg border border-[#363d4d] bg-[#1a1d24] p-4 text-xs text-[#d8dce4]">
+                WebGL viewport context was interrupted. Attempting to recover automatically...
+              </div>
+            </div>
+          )}
+        </main>
+
+        {/* Desktop Right Object Properties & Rig Inspector */}
+        {rightPanelOpen && (
+          <aside className="hidden w-64 shrink-0 border-l border-[#2c313d] md:block lg:w-72">
+            <PropertiesPanel {...sharedInspectorProps} />
+          </aside>
+        )}
+      </div>
+
+      {/* Desktop Collapsible Animation Timeline */}
+      <div
+        className={`hidden shrink-0 md:block ${timelineCollapsed ? 'h-11' : 'h-48'}`}
+      >
+        <TimelinePanel
+          objects={project.objects}
+          tracks={project.tracks}
+          selectedId={selectedId}
+          timeline={project.timeline}
+          currentFrame={currentFrame}
+          isPlaying={isPlaying}
+          collapsed={timelineCollapsed}
+          onToggleCollapsed={() => setTimelineCollapsed((c) => !c)}
+          onSelectObject={(id) => {
+            setSelectedId(id);
+            setSelectedBoneName(null);
+            setLiveBonePose(null);
+            setLivePreviewTransform(null);
+          }}
+          onPlayPause={() => setIsPlaying((p) => !p)}
+          onSeekFrame={handleSeekFrame}
+          onUpdateTimeline={handleUpdateTimeline}
+          onAddKeyframe={handleAddKeyframe}
+          onRemoveKeyframe={handleTimelineRemoveKey}
+          hasKeyAtCurrentFrame={timelineHasKey}
+          activeInterpolation={activeInterpolation}
+          onChangeInterpolation={handleChangeInterpolation}
+          selectedBoneName={selectedBoneName}
+        />
+      </div>
+
+      {/* Mobile Collapsible Bottom Drawer */}
+      {mobileTab !== 'viewport' && (
+        <div className="flex h-[46dvh] max-h-[360px] shrink-0 flex-col border-t border-[#323846] bg-[#1a1d24] md:hidden">
+          <div className="flex h-8 shrink-0 items-center justify-between border-b border-[#282d39] px-3">
+            <span className="text-[11px] font-semibold capitalize text-[#cfd4de]">
+              {mobileTab}
+            </span>
+            <button
+              type="button"
+              onClick={() => setMobileTab('viewport')}
+              aria-label="Collapse panel"
+              className="inline-flex h-7 w-7 items-center justify-center rounded text-[#9aa3b5] hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="min-h-0 flex-1 overflow-hidden">
+            {mobileTab === 'scene' && (
+              <SceneHierarchy
+                objects={project.objects}
+                selectedId={selectedId}
+                onSelect={(id) => {
+                  setSelectedId(id);
+                  setSelectedBoneName(null);
+                  setLiveBonePose(null);
+                  setLivePreviewTransform(null);
+                }}
+                onToggleVisibility={handleToggleVisibility}
+                onDelete={handleDeleteObject}
+                onAddHumanoid={handleAddHumanoid}
+                onAddPrimitive={handleAddPrimitive}
+                onImportModelFile={handleImportModelFile}
+              />
+            )}
+            {mobileTab === 'properties' && (
+              <PropertiesPanel {...sharedInspectorProps} />
+            )}
+            {mobileTab === 'timeline' && (
+              <TimelinePanel
+                objects={project.objects}
+                tracks={project.tracks}
+                selectedId={selectedId}
+                timeline={project.timeline}
+                currentFrame={currentFrame}
+                isPlaying={isPlaying}
+                collapsed={false}
+                hideCollapseToggle
+                onToggleCollapsed={() => undefined}
+                onSelectObject={(id) => {
+                  setSelectedId(id);
+                  setSelectedBoneName(null);
+                  setLiveBonePose(null);
+                  setLivePreviewTransform(null);
+                }}
+                onPlayPause={() => setIsPlaying((p) => !p)}
+                onSeekFrame={handleSeekFrame}
+                onUpdateTimeline={handleUpdateTimeline}
+                onAddKeyframe={handleAddKeyframe}
+                onRemoveKeyframe={handleTimelineRemoveKey}
+                hasKeyAtCurrentFrame={timelineHasKey}
+                activeInterpolation={activeInterpolation}
+                onChangeInterpolation={handleChangeInterpolation}
+                selectedBoneName={selectedBoneName}
+              />
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Android Mobile Bottom Tab Navigation (48px thumb-friendly targets) */}
+      <nav
+        aria-label="Studio panels"
+        className="grid h-12 shrink-0 grid-cols-4 border-t border-[#2c313d] bg-[#161920] md:hidden"
+      >
+        {(
+          [
+            { id: 'viewport', label: 'Viewport', icon: Box },
+            { id: 'scene', label: 'Scene', icon: Layers },
+            { id: 'properties', label: 'Props', icon: SlidersHorizontal },
+            { id: 'timeline', label: 'Timeline', icon: Clapperboard },
+          ] as const
+        ).map(({ id, label, icon: Icon }) => {
+          const active = mobileTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setMobileTab(active && id !== 'viewport' ? 'viewport' : id)}
+              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                active ? 'text-amber-400' : 'text-[#9aa3b5]'
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Saved Projects Modal */}
+      <ProjectsModal
+        open={loadModalOpen}
+        currentProjectId={project.id}
+        onClose={() => setLoadModalOpen(false)}
+        onLoadProject={handleLoadProjectById}
+        onImportProjectJSON={handleImportProjectJSON}
+      />
+
+      {/* New Project Unsaved Changes Confirmation Dialog (avoids window.confirm) */}
+      {confirmNewOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setConfirmNewOpen(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-lg border border-[#353c4a] bg-[#1a1d24] p-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 className="font-display text-sm font-semibold text-[#f0f2f6]">
+              Start a new project?
+            </h2>
+            <p className="mt-1.5 text-xs leading-relaxed text-[#a8b0bf]">
+              You have unsaved changes in <strong className="text-[#e8eaee]">{project.name}</strong>.
+              Save first if you want to reopen it later.
+            </p>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmNewOpen(false)}
+                className="h-8 rounded px-3 text-xs font-medium text-[#b5bcc9] hover:bg-[#252a35] hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={performNewProject}
+                className="h-8 rounded bg-amber-500 px-3 text-xs font-semibold text-[#15171c] hover:bg-amber-400"
+              >
+                Discard &amp; New
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Real Status Toasts */}
+      <StudioToast toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}

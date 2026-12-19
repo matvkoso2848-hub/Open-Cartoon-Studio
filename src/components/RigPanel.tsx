@@ -1,0 +1,595 @@
+import { useMemo, useState } from 'react';
+import {
+  Bone,
+  ChevronDown,
+  ChevronRight,
+  Diamond,
+  Eye,
+  EyeOff,
+  RotateCcw,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  AnimationTrack,
+  BoneTransformData,
+  IKChainId,
+  IKTargetData,
+  RigInfo,
+  SceneObjectData,
+  Vec3,
+} from '../types/studio';
+import { HUMANOID_IK_CHAINS } from '../engine/humanoidRig';
+import { getBoneKeyframeFrames, hasBoneKeyframeAtFrame } from '../engine/animationEngine';
+import { AxisInput } from './PropertiesPanel';
+
+interface RigPanelProps {
+  selectedObject: SceneObjectData;
+  rigInfo: RigInfo | null;
+  selectedBoneName: string | null;
+  selectedBonePose: BoneTransformData | null;
+  tracks: Record<string, AnimationTrack>;
+  currentFrame: number;
+  onSelectBone: (boneName: string | null) => void;
+  onToggleSkeleton: (objectId: string) => void;
+  onUpdateBonePose: (objectId: string, boneName: string, pose: BoneTransformData) => void;
+  onResetBone: (objectId: string, boneName: string) => void;
+  onResetAllBones: (objectId: string) => void;
+  onKeyframeBone: (objectId: string, boneName: string) => void;
+  onRemoveBoneKeyframe: (objectId: string, boneName: string, frame: number) => void;
+  onJumpToFrame: (frame: number) => void;
+  onToggleIKChain: (objectId: string, chainId: IKChainId, enabled: boolean) => void;
+  onUpdateIKTarget: (objectId: string, chainId: IKChainId, target: Vec3) => void;
+  onBakeIKChain: (objectId: string, chainId: IKChainId) => void;
+}
+
+const IK_CHAIN_ORDER: IKChainId[] = ['leftArm', 'rightArm', 'leftLeg', 'rightLeg'];
+
+export function RigPanel({
+  selectedObject,
+  rigInfo,
+  selectedBoneName,
+  selectedBonePose,
+  tracks,
+  currentFrame,
+  onSelectBone,
+  onToggleSkeleton,
+  onUpdateBonePose,
+  onResetBone,
+  onResetAllBones,
+  onKeyframeBone,
+  onRemoveBoneKeyframe,
+  onJumpToFrame,
+  onToggleIKChain,
+  onUpdateIKTarget,
+  onBakeIKChain,
+}: RigPanelProps) {
+  const [search, setSearch] = useState('');
+  const [ikOpen, setIkOpen] = useState(false);
+  const [activeChainId, setActiveChainId] = useState<IKChainId>('rightArm');
+
+  const roundedFrame = Math.round(currentFrame);
+
+  const filteredBones = useMemo(() => {
+    if (!rigInfo) return [];
+    const q = search.trim().toLowerCase();
+    if (!q) return rigInfo.bones;
+    return rigInfo.bones.filter(
+      (b) =>
+        b.name.toLowerCase().includes(q) ||
+        (b.parentName && b.parentName.toLowerCase().includes(q)),
+    );
+  }, [rigInfo, search]);
+
+  const selectedBoneInfo = useMemo(() => {
+    if (!rigInfo || !selectedBoneName) return null;
+    return rigInfo.bones.find((b) => b.name === selectedBoneName) ?? null;
+  }, [rigInfo, selectedBoneName]);
+
+  const boneKeyFrames = useMemo(
+    () => getBoneKeyframeFrames(tracks, selectedObject.id, selectedBoneName),
+    [tracks, selectedObject.id, selectedBoneName],
+  );
+
+  const hasBoneKeyHere = hasBoneKeyframeAtFrame(
+    tracks,
+    selectedObject.id,
+    selectedBoneName,
+    roundedFrame,
+  );
+
+  // Honest state for props or unrigged GLB/GLTF models
+  if (!rigInfo || rigInfo.boneCount === 0) {
+    const isGltf = selectedObject.kind === 'gltf';
+    return (
+      <div className="studio-scroll flex-1 overflow-y-auto p-4 text-xs">
+        <div className="rounded-md border border-[#2f3644] bg-[#151820] p-3.5 text-[#a9b1c1]">
+          <div className="mb-1.5 flex items-center gap-2 font-semibold text-[#e2e6ee]">
+            <Bone className="h-4 w-4 text-[#8d96a8]" />
+            <span>No Skeleton Detected</span>
+          </div>
+          {isGltf ? (
+            <p className="leading-relaxed">
+              This imported GLB/GLTF model does not contain a bone hierarchy or skinned mesh.
+              Automatic rigging for arbitrary unrigged models is not included yet and is planned
+              for a future version.
+            </p>
+          ) : (
+            <p className="leading-relaxed">
+              Primitive props do not have a character skeleton. Select the Sample Humanoid or
+              import a rigged GLB/GLTF character to inspect and animate bones.
+            </p>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const showSkel = Boolean(selectedObject.showSkeleton);
+  const isProceduralHumanoid = rigInfo.kind === 'humanoid_procedural';
+  const activeChainDef = HUMANOID_IK_CHAINS[activeChainId];
+  const activeIK: IKTargetData = selectedObject.ikTargets?.[activeChainId] ?? {
+    chainId: activeChainId,
+    enabled: false,
+    target: activeChainDef.defaultTarget,
+  };
+
+  const updateBoneRotation = (axis: 'x' | 'y' | 'z', val: number) => {
+    if (!selectedBoneName || !selectedBonePose) return;
+    onUpdateBonePose(selectedObject.id, selectedBoneName, {
+      rotation: { ...selectedBonePose.rotation, [axis]: val },
+      ...(selectedBonePose.position ? { position: { ...selectedBonePose.position } } : {}),
+    });
+  };
+
+  const updateBonePosition = (axis: 'x' | 'y' | 'z', val: number) => {
+    if (!selectedBoneName || !selectedBonePose || !selectedBoneInfo?.canTranslate) return;
+    const basePos = selectedBonePose.position ?? selectedBoneInfo.restPosition;
+    onUpdateBonePose(selectedObject.id, selectedBoneName, {
+      rotation: { ...selectedBonePose.rotation },
+      position: { ...basePos, [axis]: val },
+    });
+  };
+
+  const updateIKAxis = (axis: 'x' | 'y' | 'z', val: number) => {
+    onUpdateIKTarget(selectedObject.id, activeChainId, {
+      ...activeIK.target,
+      [axis]: val,
+    });
+  };
+
+  return (
+    <div className="studio-scroll flex-1 overflow-y-auto">
+      {/* Skeleton Header & Controls */}
+      <section className="border-b border-[#2c313d] p-3">
+        <div className="mb-2 flex items-center justify-between">
+          <div>
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-[#e2e6ee]">
+              <Bone className="h-3.5 w-3.5 text-amber-400" />
+              <span>
+                {rigInfo.kind === 'humanoid_procedural' ? 'Humanoid Rig' : 'GLTF Skeleton'}
+              </span>
+            </div>
+            <p className="font-mono-num mt-0.5 text-[11px] text-[#8a93a5]">
+              {rigInfo.boneCount} bones · {selectedObject.playEmbeddedClip ? 'Clip active' : 'FK/Pose mode'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => onToggleSkeleton(selectedObject.id)}
+            aria-pressed={showSkel}
+            className={`inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded border text-xs font-medium transition-colors md:h-8 ${
+              showSkel
+                ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                : 'border-[#323947] bg-[#222732] text-[#c5cbd6] hover:text-white'
+            }`}
+          >
+            {showSkel ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+            <span>{showSkel ? 'Bones On' : 'Bones Off'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onResetAllBones(selectedObject.id)}
+            title="Reset all bones to rest pose"
+            className="inline-flex h-9 items-center justify-center gap-1 rounded border border-[#323947] bg-[#222732] px-2.5 text-xs font-medium text-[#c5cbd6] transition-colors hover:border-[#454e60] hover:text-white md:h-8"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>Reset Pose</span>
+          </button>
+        </div>
+
+        {selectedObject.playEmbeddedClip && (
+          <p className="mt-2 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] leading-snug text-amber-200">
+            Embedded GLTF clip is playing. Editing or keyframing a bone switches this model to
+            manual pose mode.
+          </p>
+        )}
+      </section>
+
+      {/* Selected Bone Inspector */}
+      {selectedBoneInfo && selectedBonePose && (
+        <section className="border-b border-[#2c313d] bg-[#171b23] p-3">
+          <div className="mb-2 flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="truncate text-xs font-semibold text-amber-300">
+                {selectedBoneInfo.name}
+              </div>
+              <div className="mt-0.5 text-[11px] text-[#8a93a5]">
+                Parent:{' '}
+                <span className="text-[#c5cbd6]">
+                  {selectedBoneInfo.parentName ?? 'Object Root'}
+                </span>
+                {selectedBoneInfo.childCount > 0 && (
+                  <span> · {selectedBoneInfo.childCount} child{selectedBoneInfo.childCount === 1 ? '' : 'ren'}</span>
+                )}
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => onResetBone(selectedObject.id, selectedBoneInfo.name)}
+                title="Reset selected bone"
+                aria-label="Reset selected bone"
+                className="inline-flex h-8 w-8 items-center justify-center rounded text-[#9aa3b5] hover:bg-[#272d39] hover:text-white md:h-7 md:w-7"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelectBone(null)}
+                title="Return to object transform"
+                aria-label="Deselect bone"
+                className="inline-flex h-8 w-8 items-center justify-center rounded text-[#9aa3b5] hover:bg-[#272d39] hover:text-white md:h-7 md:w-7"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-2.5">
+            <div>
+              <div className="mb-1 flex items-center justify-between text-[11px] text-[#96a0b2]">
+                <span>Rotation (deg)</span>
+                <span className="text-[10px] text-[#7c8596]">Local</span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                <AxisInput
+                  axis="x"
+                  value={selectedBonePose.rotation.x}
+                  step={1}
+                  ariaLabel={`${selectedBoneInfo.name} rotation X`}
+                  onChange={(v) => updateBoneRotation('x', v)}
+                />
+                <AxisInput
+                  axis="y"
+                  value={selectedBonePose.rotation.y}
+                  step={1}
+                  ariaLabel={`${selectedBoneInfo.name} rotation Y`}
+                  onChange={(v) => updateBoneRotation('y', v)}
+                />
+                <AxisInput
+                  axis="z"
+                  value={selectedBonePose.rotation.z}
+                  step={1}
+                  ariaLabel={`${selectedBoneInfo.name} rotation Z`}
+                  onChange={(v) => updateBoneRotation('z', v)}
+                />
+              </div>
+            </div>
+
+            {selectedBoneInfo.canTranslate ? (
+              <div>
+                <div className="mb-1 flex items-center justify-between text-[11px] text-[#96a0b2]">
+                  <span>Position (m)</span>
+                  <span className="text-[10px] text-emerald-400/80">Translatable</span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <AxisInput
+                    axis="x"
+                    value={selectedBonePose.position?.x ?? selectedBoneInfo.restPosition.x}
+                    step={0.02}
+                    ariaLabel={`${selectedBoneInfo.name} position X`}
+                    onChange={(v) => updateBonePosition('x', v)}
+                  />
+                  <AxisInput
+                    axis="y"
+                    value={selectedBonePose.position?.y ?? selectedBoneInfo.restPosition.y}
+                    step={0.02}
+                    ariaLabel={`${selectedBoneInfo.name} position Y`}
+                    onChange={(v) => updateBonePosition('y', v)}
+                  />
+                  <AxisInput
+                    axis="z"
+                    value={selectedBonePose.position?.z ?? selectedBoneInfo.restPosition.z}
+                    step={0.02}
+                    ariaLabel={`${selectedBoneInfo.name} position Z`}
+                    onChange={(v) => updateBonePosition('z', v)}
+                  />
+                </div>
+              </div>
+            ) : (
+              <p className="text-[11px] text-[#7c8596]">
+                Rotation-only joint (move Hips or Root to reposition the character).
+              </p>
+            )}
+
+            {/* Bone Keyframe Controls */}
+            <div className="border-t border-[#262c38] pt-2.5">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onKeyframeBone(selectedObject.id, selectedBoneInfo.name)}
+                  className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded bg-amber-500/15 text-xs font-medium text-amber-300 ring-1 ring-inset ring-amber-500/40 transition-colors hover:bg-amber-500/25 md:h-8"
+                >
+                  <Diamond className="h-3 w-3 fill-amber-400 text-amber-400" />
+                  <span>
+                    {hasBoneKeyHere ? `Update Key (F${roundedFrame})` : `Key Bone (F${roundedFrame})`}
+                  </span>
+                </button>
+                {hasBoneKeyHere && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onRemoveBoneKeyframe(selectedObject.id, selectedBoneInfo.name, roundedFrame)
+                    }
+                    title="Remove this bone's keyframe at current frame"
+                    aria-label="Remove bone keyframe"
+                    className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded border border-[#343b49] text-[#a6aebd] hover:border-rose-500/50 hover:text-rose-300 md:h-8 md:w-8"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {boneKeyFrames.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1">
+                  {boneKeyFrames.map((f) => {
+                    const active = f === roundedFrame;
+                    return (
+                      <button
+                        key={f}
+                        type="button"
+                        onClick={() => onJumpToFrame(f)}
+                        className={`font-mono-num rounded px-2 py-0.5 text-[11px] transition-colors ${
+                          active
+                            ? 'bg-sky-500 font-semibold text-[#0e141b]'
+                            : 'bg-[#252a35] text-[#c7cdd9] hover:bg-[#313847]'
+                        }`}
+                      >
+                        F{f}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Searchable Bone Hierarchy Tree */}
+      <section className="border-b border-[#2c313d] p-3">
+        <div className="mb-2 flex items-center justify-between">
+          <h3 className="text-xs font-semibold text-[#d7dce5]">Bone Hierarchy</h3>
+          <span className="text-[11px] text-[#7c8596]">Tap in 3D or list</span>
+        </div>
+
+        <div className="relative mb-2">
+          <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#737c8f]" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter bones..."
+            aria-label="Filter bone hierarchy"
+            className="h-9 w-full rounded border border-[#2f3644] bg-[#14171d] pl-7 pr-7 text-xs text-[#e6e9ef] placeholder-[#6c7587] outline-none focus:border-amber-500/80 md:h-8"
+          />
+          {search && (
+            <button
+              type="button"
+              onClick={() => setSearch('')}
+              aria-label="Clear bone filter"
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-[#7c8596] hover:text-white"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+
+        <div className="max-h-56 overflow-y-auto rounded border border-[#272c38] bg-[#14171d]">
+          {filteredBones.length === 0 ? (
+            <p className="px-3 py-4 text-center text-[11px] text-[#7c8596]">
+              No bones match &ldquo;{search}&rdquo;.
+            </p>
+          ) : (
+            filteredBones.map((bone) => {
+              const isSelected = bone.name === selectedBoneName;
+              const isParentOfSelected =
+                selectedBoneInfo !== null && selectedBoneInfo.parentName === bone.name;
+              const isChildOfSelected =
+                selectedBoneInfo !== null && bone.parentName === selectedBoneInfo.name;
+              const hasAnyKeys = getBoneKeyframeFrames(tracks, selectedObject.id, bone.name).length > 0;
+              const indentPx = search.trim() ? 8 : Math.min(bone.depth, 6) * 12 + 8;
+
+              return (
+                <button
+                  key={bone.name}
+                  type="button"
+                  onClick={() => onSelectBone(bone.name)}
+                  style={{ paddingLeft: `${indentPx}px` }}
+                  className={`flex h-10 w-full items-center justify-between gap-2 border-b border-[#1e232d] pr-2.5 text-left text-xs transition-colors last:border-b-0 md:h-8 ${
+                    isSelected
+                      ? 'bg-amber-500/20 font-medium text-amber-200'
+                      : isParentOfSelected || isChildOfSelected
+                        ? 'bg-sky-500/10 text-sky-200'
+                        : 'text-[#c2c9d6] hover:bg-[#1e232e]'
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    {!search.trim() && bone.depth > 0 && (
+                      <span
+                        aria-hidden="true"
+                        className="inline-block h-px w-2 shrink-0 bg-[#3a4254]"
+                      />
+                    )}
+                    <span className="truncate">{bone.name}</span>
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    {hasAnyKeys && (
+                      <span
+                        title="Bone has animation keyframes"
+                        className="h-1.5 w-1.5 rotate-45 bg-sky-400"
+                      />
+                    )}
+                    {bone.canTranslate && (
+                      <span className="text-[10px] text-[#788296]">XYZ</span>
+                    )}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </section>
+
+      {/* Analytical 2-Bone IK Foundation (Procedural Humanoid) */}
+      {isProceduralHumanoid && (
+        <section className="p-3">
+          <button
+            type="button"
+            onClick={() => setIkOpen((v) => !v)}
+            className="flex w-full items-center justify-between text-left"
+          >
+            <span className="text-xs font-semibold text-[#d7dce5]">
+              Inverse Kinematics (2-Bone)
+            </span>
+            {ikOpen ? (
+              <ChevronDown className="h-4 w-4 text-[#8d96a8]" />
+            ) : (
+              <ChevronRight className="h-4 w-4 text-[#8d96a8]" />
+            )}
+          </button>
+
+          {ikOpen && (
+            <div className="mt-2.5 space-y-2.5">
+              <div className="grid grid-cols-2 gap-1">
+                {IK_CHAIN_ORDER.map((cid) => {
+                  const def = HUMANOID_IK_CHAINS[cid];
+                  const active = cid === activeChainId;
+                  const chainEnabled = Boolean(selectedObject.ikTargets?.[cid]?.enabled);
+                  return (
+                    <button
+                      key={cid}
+                      type="button"
+                      onClick={() => setActiveChainId(cid)}
+                      className={`flex h-9 items-center justify-between rounded border px-2 text-[11px] font-medium transition-colors md:h-7 ${
+                        active
+                          ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
+                          : 'border-[#2f3644] bg-[#14171d] text-[#b4bccb] hover:text-white'
+                      }`}
+                    >
+                      <span>{def.label}</span>
+                      {chainEnabled && (
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center justify-between rounded border border-[#2b313e] bg-[#14171d] px-2.5 py-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-[#dce1ea]">
+                    {activeChainDef.label} IK
+                  </div>
+                  <div className="text-[10px] text-[#7c8596]">
+                    {activeChainDef.upperBone} → {activeChainDef.lowerBone}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={activeIK.enabled}
+                  onClick={() => onToggleIKChain(selectedObject.id, activeChainId, !activeIK.enabled)}
+                  className={`h-7 rounded px-2.5 text-[11px] font-semibold transition-colors ${
+                    activeIK.enabled
+                      ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-inset ring-emerald-500/50'
+                      : 'bg-[#262c38] text-[#a7b0c0] hover:text-white'
+                  }`}
+                >
+                  {activeIK.enabled ? 'Enabled' : 'Enable'}
+                </button>
+              </div>
+
+              {activeIK.enabled && (
+                <>
+                  <div>
+                    <div className="mb-1 text-[11px] text-[#96a0b2]">
+                      Target Position (local m)
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <AxisInput
+                        axis="x"
+                        value={activeIK.target.x}
+                        step={0.03}
+                        ariaLabel={`${activeChainDef.label} IK target X`}
+                        onChange={(v) => updateIKAxis('x', v)}
+                      />
+                      <AxisInput
+                        axis="y"
+                        value={activeIK.target.y}
+                        step={0.03}
+                        ariaLabel={`${activeChainDef.label} IK target Y`}
+                        onChange={(v) => updateIKAxis('y', v)}
+                      />
+                      <AxisInput
+                        axis="z"
+                        value={activeIK.target.z}
+                        step={0.03}
+                        ariaLabel={`${activeChainDef.label} IK target Z`}
+                        onChange={(v) => updateIKAxis('z', v)}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onBakeIKChain(selectedObject.id, activeChainId)}
+                      className="inline-flex h-8 flex-1 items-center justify-center rounded bg-emerald-500/15 text-xs font-medium text-emerald-300 ring-1 ring-inset ring-emerald-500/40 hover:bg-emerald-500/25"
+                    >
+                      Bake to Pose &amp; Key
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateIKTarget(
+                          selectedObject.id,
+                          activeChainId,
+                          activeChainDef.defaultTarget,
+                        )
+                      }
+                      className="inline-flex h-8 items-center justify-center rounded border border-[#323947] px-2.5 text-[11px] text-[#b5bcc9] hover:text-white"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                </>
+              )}
+
+              <p className="text-[11px] leading-snug text-[#7c8596]">
+                Basic analytical 2-bone solver with hinge clamping. Enable bones overlay to view
+                green target diamonds in the viewport.
+              </p>
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
