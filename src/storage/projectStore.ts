@@ -1,14 +1,27 @@
 import {
+  AnimationClipAsset,
+  AnimationClipCategory,
+  AnimationClipInstance,
+  AnimationClipKeyframe,
   BoneTransformData,
   CURRENT_SCHEMA_VERSION,
+  FacePoseData,
+  FacialClipAsset,
+  FacialClipKeyframe,
+  GazeTargetData,
   IKChainId,
   IKTargetData,
+  InterpolationMode,
+  PhonemeId,
+  PhonemeKeyframe,
+  ProceduralFaceSettings,
   ProjectSummary,
   StoredAssetRecord,
   StudioProject,
   Vec3,
 } from '../types/studio';
 import { countTotalKeyframes } from '../engine/animationEngine';
+import { PHONEME_ORDER, sanitizeFacePose } from '../engine/facialRig';
 
 const DB_NAME = 'open-cartoon-studio-db';
 const DB_VERSION = 1;
@@ -102,6 +115,14 @@ function formatStorageError(err: unknown, fallback: string): Error {
 const VALID_KINDS = new Set(['humanoid', 'box', 'sphere', 'cylinder', 'gltf']);
 const VALID_INTERP = new Set(['linear', 'smooth', 'step']);
 const VALID_IK_CHAINS = new Set<IKChainId>(['leftArm', 'rightArm', 'leftLeg', 'rightLeg']);
+const VALID_CLIP_CATEGORIES = new Set<AnimationClipCategory>([
+  'locomotion',
+  'idle',
+  'action',
+  'social',
+  'posture',
+  'custom',
+]);
 
 function toFiniteNumber(value: unknown, fallback: number): number {
   const n = Number(value);
@@ -187,7 +208,6 @@ function sanitizeIKTargets(
     const item = val as Partial<IKTargetData>;
     const chainId = key as IKChainId;
     const entry: IKTargetData = {
-      chainId,
       enabled: Boolean(item.enabled),
       target: sanitizeVec3(item.target, 0),
     };
@@ -199,8 +219,203 @@ function sanitizeIKTargets(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function sanitizeMorphWeights(raw: unknown): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!k.trim()) continue;
+    const n = Number(v);
+    if (Number.isFinite(n)) {
+      out[k] = Math.max(0, Math.min(1, n));
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function sanitizeClipLayers(raw: unknown): AnimationClipInstance[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: AnimationClipInstance[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const l = item as Partial<AnimationClipInstance>;
+    if (typeof l.clipId !== 'string' || !l.clipId.trim()) continue;
+    out.push({
+      id:
+        typeof l.id === 'string' && l.id.trim()
+          ? l.id.trim()
+          : `layer_${out.length}_${Date.now().toString(36)}`,
+      clipId: l.clipId.trim(),
+      startFrame: Math.max(0, Math.round(toFiniteNumber(l.startFrame, 0))),
+      durationFrames: Math.max(1, Math.round(toFiniteNumber(l.durationFrames, 24))),
+      blendInFrames: Math.max(0, Math.round(toFiniteNumber(l.blendInFrames, 6))),
+      blendOutFrames: Math.max(0, Math.round(toFiniteNumber(l.blendOutFrames, 6))),
+      weight: Math.max(0, Math.min(1, toFiniteNumber(l.weight, 1))),
+      speed: Math.max(0.1, Math.min(4, toFiniteNumber(l.speed, 1))),
+      loop: typeof l.loop === 'boolean' ? l.loop : true,
+      muted: Boolean(l.muted),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function sanitizeCustomClips(raw: unknown): AnimationClipAsset[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: AnimationClipAsset[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const c = item as Partial<AnimationClipAsset>;
+    if (typeof c.id !== 'string' || !c.id.trim() || !Array.isArray(c.keyframes)) continue;
+
+    const kfs: AnimationClipKeyframe[] = [];
+    for (const rawKf of c.keyframes) {
+      if (!rawKf || typeof rawKf !== 'object') continue;
+      const k = rawKf as Partial<AnimationClipKeyframe>;
+      const bonePoses = sanitizeBonePoses(k.bonePoses);
+      const facePose = k.facePose ? sanitizeFacePose(k.facePose) : undefined;
+      const hasRootOffset = k.rootOffset && typeof k.rootOffset === 'object';
+      kfs.push({
+        frame: Math.max(0, Math.round(toFiniteNumber(k.frame, 0))),
+        interpolation:
+          typeof k.interpolation === 'string' && VALID_INTERP.has(k.interpolation)
+            ? (k.interpolation as InterpolationMode)
+            : 'smooth',
+        ...(bonePoses ? { bonePoses } : {}),
+        ...(facePose ? { facePose } : {}),
+        ...(hasRootOffset
+          ? {
+              rootOffset: {
+                ...(k.rootOffset!.position
+                  ? { position: sanitizeVec3(k.rootOffset!.position, 0) }
+                  : {}),
+                ...(k.rootOffset!.rotation
+                  ? { rotation: sanitizeVec3(k.rootOffset!.rotation, 0) }
+                  : {}),
+              },
+            }
+          : {}),
+      });
+    }
+    if (kfs.length === 0) continue;
+
+    out.push({
+      id: c.id.trim(),
+      name: typeof c.name === 'string' && c.name.trim() ? c.name.trim() : 'Custom Clip',
+      category:
+        typeof c.category === 'string' && VALID_CLIP_CATEGORIES.has(c.category as AnimationClipCategory)
+          ? (c.category as AnimationClipCategory)
+          : 'custom',
+      durationFrames: Math.max(1, Math.round(toFiniteNumber(c.durationFrames, 24))),
+      fps: Math.max(1, Math.min(120, Math.round(toFiniteNumber(c.fps, 24)))),
+      loop: typeof c.loop === 'boolean' ? c.loop : true,
+      isBuiltIn: false,
+      keyframes: kfs.sort((a, b) => a.frame - b.frame),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+const VALID_PHONEMES = new Set<string>(PHONEME_ORDER);
+
+function sanitizePartialFacePose(raw: unknown): Partial<FacePoseData> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const full = sanitizeFacePose(raw);
+  if (!full) return undefined;
+  const out: Partial<FacePoseData> = {};
+  for (const key of Object.keys(raw as Record<string, unknown>) as Array<keyof FacePoseData>) {
+    if (key in full) {
+      out[key] = full[key];
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function sanitizeGazeTarget(raw: unknown): GazeTargetData | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const g = raw as Partial<GazeTargetData>;
+  return {
+    enabled: Boolean(g.enabled),
+    target: sanitizeVec3(g.target, 0),
+    blend: Math.max(0, Math.min(1, toFiniteNumber(g.blend, 1))),
+  };
+}
+
+function sanitizeFaceSettings(raw: unknown): ProceduralFaceSettings | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const s = raw as Partial<ProceduralFaceSettings>;
+  return {
+    enabled: typeof s.enabled === 'boolean' ? s.enabled : true,
+    autoBlink: typeof s.autoBlink === 'boolean' ? s.autoBlink : true,
+    blinkIntervalSec: Math.max(1.4, Math.min(10, toFiniteNumber(s.blinkIntervalSec, 3.6))),
+    blinkDurationSec: Math.max(0.08, Math.min(0.45, toFiniteNumber(s.blinkDurationSec, 0.16))),
+    eyeSaccades: typeof s.eyeSaccades === 'boolean' ? s.eyeSaccades : true,
+    saccadeAmount: Math.max(0, Math.min(1, toFiniteNumber(s.saccadeAmount, 0.35))),
+    microExpression: typeof s.microExpression === 'boolean' ? s.microExpression : true,
+    microAmount: Math.max(0, Math.min(1, toFiniteNumber(s.microAmount, 0.25))),
+    asymmetry: typeof s.asymmetry === 'boolean' ? s.asymmetry : true,
+    asymmetryAmount: Math.max(0, Math.min(1, toFiniteNumber(s.asymmetryAmount, 0.25))),
+  };
+}
+
+function sanitizePhonemeTrack(raw: unknown): PhonemeKeyframe[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: PhonemeKeyframe[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const p = item as Partial<PhonemeKeyframe>;
+    if (typeof p.phoneme !== 'string' || !VALID_PHONEMES.has(p.phoneme)) continue;
+    out.push({
+      id: typeof p.id === 'string' && p.id.trim() ? p.id.trim() : `ph_${out.length}`,
+      frame: Math.max(0, Math.round(toFiniteNumber(p.frame, 0))),
+      phoneme: p.phoneme as PhonemeId,
+      durationFrames: Math.max(1, Math.round(toFiniteNumber(p.durationFrames, 4))),
+      intensity: Math.max(0, Math.min(1, toFiniteNumber(p.intensity, 0.9))),
+    });
+  }
+  return out.length > 0 ? out.sort((a, b) => a.frame - b.frame) : undefined;
+}
+
+function sanitizeCustomFaceClips(raw: unknown): FacialClipAsset[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: FacialClipAsset[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const c = item as Partial<FacialClipAsset>;
+    if (typeof c.id !== 'string' || !c.id.trim() || !Array.isArray(c.keyframes)) continue;
+    const kfs: FacialClipKeyframe[] = [];
+    for (const rawKf of c.keyframes) {
+      if (!rawKf || typeof rawKf !== 'object') continue;
+      const k = rawKf as Partial<FacialClipKeyframe>;
+      const facePose = sanitizeFacePose(k.facePose);
+      if (!facePose) continue;
+      kfs.push({
+        frame: Math.max(0, Math.round(toFiniteNumber(k.frame, 0))),
+        interpolation:
+          typeof k.interpolation === 'string' && VALID_INTERP.has(k.interpolation)
+            ? (k.interpolation as InterpolationMode)
+            : 'smooth',
+        facePose,
+        ...(typeof k.expressionName === 'string' && k.expressionName.trim()
+          ? { expressionName: k.expressionName.trim() }
+          : {}),
+      });
+    }
+    if (kfs.length === 0) continue;
+    const phonemes = sanitizePhonemeTrack(c.phonemes);
+    out.push({
+      id: c.id.trim(),
+      name: typeof c.name === 'string' && c.name.trim() ? c.name.trim() : 'Face Clip',
+      durationFrames: Math.max(1, Math.round(toFiniteNumber(c.durationFrames, 24))),
+      fps: Math.max(1, Math.min(120, Math.round(toFiniteNumber(c.fps, 24)))),
+      isBuiltIn: false,
+      keyframes: kfs.sort((a, b) => a.frame - b.frame),
+      ...(phonemes ? { phonemes } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 /**
- * Validates and migrates any saved or imported StudioProject (V1 -> V2 compatible).
+ * Validates and migrates any saved or imported StudioProject (V1/V2/V3 -> V4 compatible).
  */
 export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioProject {
   const safeObjects: StudioProject['objects'] = [];
@@ -227,6 +442,12 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
 
     const bonePoses = sanitizeBonePoses(o.bonePoses);
     const ikTargets = sanitizeIKTargets(o.ikTargets);
+    const facePose = o.facePose ? sanitizeFacePose(o.facePose) : undefined;
+    const morphWeights = sanitizeMorphWeights(o.morphWeights);
+    const clipLayers = sanitizeClipLayers(o.clipLayers);
+    const gazeTarget = sanitizeGazeTarget(o.gazeTarget);
+    const faceSettings = sanitizeFaceSettings(o.faceSettings);
+    const phonemeTrack = sanitizePhonemeTrack(o.phonemeTrack);
 
     safeObjects.push({
       id,
@@ -250,6 +471,12 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
             : undefined,
       ...(bonePoses ? { bonePoses } : {}),
       ...(ikTargets ? { ikTargets } : {}),
+      ...(facePose ? { facePose } : {}),
+      ...(morphWeights ? { morphWeights } : {}),
+      ...(clipLayers ? { clipLayers } : {}),
+      ...(gazeTarget ? { gazeTarget } : {}),
+      ...(faceSettings ? { faceSettings } : {}),
+      ...(phonemeTrack ? { phonemeTrack } : {}),
     });
   }
 
@@ -273,12 +500,24 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
         if (bonePoses) {
           trackHasBones = true;
         }
+        const facePose = rawKf.facePose ? sanitizeFacePose(rawKf.facePose) : undefined;
+        const eyePose = rawKf.eyePose ? sanitizePartialFacePose(rawKf.eyePose) : undefined;
+        const mouthPose = rawKf.mouthPose ? sanitizePartialFacePose(rawKf.mouthPose) : undefined;
+        const expressionName =
+          typeof rawKf.expressionName === 'string' && rawKf.expressionName.trim()
+            ? rawKf.expressionName.trim()
+            : undefined;
+        const morphWeights = sanitizeMorphWeights(rawKf.morphWeights);
         dedupByFrame.set(frame, {
           frame,
           interpolation: interp,
           transform: sanitizeTransform(rawKf.transform),
           ...(bonePoses ? { bonePoses } : {}),
-          ...(rawKf.morphWeights ? { morphWeights: rawKf.morphWeights } : {}),
+          ...(facePose ? { facePose } : {}),
+          ...(eyePose ? { eyePose } : {}),
+          ...(mouthPose ? { mouthPose } : {}),
+          ...(expressionName ? { expressionName } : {}),
+          ...(morphWeights ? { morphWeights } : {}),
         });
       }
 
@@ -306,6 +545,9 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
       ? (rawTimeline.defaultInterpolation as StudioProject['timeline']['defaultInterpolation'])
       : 'smooth';
 
+  const customClips = sanitizeCustomClips(candidate.customClips);
+  const customFaceClips = sanitizeCustomFaceClips(candidate.customFaceClips);
+
   return {
     id:
       typeof candidate.id === 'string' && candidate.id.trim()
@@ -332,6 +574,8 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
       loop: typeof rawTimeline.loop === 'boolean' ? rawTimeline.loop : true,
       defaultInterpolation,
     },
+    ...(customClips ? { customClips } : {}),
+    ...(customFaceClips ? { customFaceClips } : {}),
   };
 }
 
@@ -425,7 +669,7 @@ export async function deleteProject(projectId: string): Promise<void> {
 export function exportProjectToJSON(project: StudioProject): void {
   const payload = {
     application: 'Open Cartoon Studio',
-    version: '0.2',
+    version: '0.3',
     exportedAt: new Date().toISOString(),
     project,
   };

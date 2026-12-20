@@ -147,6 +147,8 @@ export async function parseGltfBuffer(
     assetGenerator: assetInfo.generator,
     hasSkeleton: Boolean(inspectedRig),
     boneCount: inspectedRig?.info.boneCount ?? 0,
+    hasSkinning: inspectedRig?.info.hasSkinning ?? false,
+    morphTargetCount: inspectedRig?.info.morphTargets?.length ?? 0,
   };
 
   return {

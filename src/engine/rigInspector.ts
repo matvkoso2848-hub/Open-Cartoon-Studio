@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { BoneInfo, RigInfo, roundNum } from '../types/studio';
+import { detectFacialMorphSummary, inspectMorphTargets } from './facialRig';
+import { isFingerBoneName } from './handGestures';
 
 const RAD_TO_DEG = 180 / Math.PI;
 
@@ -87,16 +89,20 @@ export function inspectSkeleton(
   kind: RigInfo['kind'],
 ): InspectedRig | null {
   const discovered = new Set<THREE.Bone>();
+  let hasSkinning = false;
 
   root.traverse((node) => {
     if ((node as THREE.Bone).isBone) {
       discovered.add(node as THREE.Bone);
     }
     const skinned = node as THREE.SkinnedMesh;
-    if (skinned.isSkinnedMesh && skinned.skeleton?.bones) {
-      for (const bone of skinned.skeleton.bones) {
-        if (bone && (bone as THREE.Bone).isBone) {
-          discovered.add(bone);
+    if (skinned.isSkinnedMesh) {
+      hasSkinning = true;
+      if (skinned.skeleton?.bones) {
+        for (const bone of skinned.skeleton.bones) {
+          if (bone && (bone as THREE.Bone).isBone) {
+            discovered.add(bone);
+          }
         }
       }
     }
@@ -193,11 +199,19 @@ export function inspectSkeleton(
     if (!visited.has(b.name)) walk(b, 0);
   }
 
+  const fingerBoneCount = bonesInfo.filter((b) => isFingerBoneName(b.name)).length;
+  const morphTargets = inspectMorphTargets(root);
+  const facialMorphSummary =
+    morphTargets.length > 0 ? detectFacialMorphSummary(morphTargets) : undefined;
+
   return {
     info: {
       kind,
       boneCount: bonesInfo.length,
       bones: bonesInfo,
+      hasSkinning,
+      fingerBoneCount,
+      ...(morphTargets.length > 0 ? { morphTargets, facialMorphSummary } : {}),
     },
     boneMap,
     restPoseMap,
@@ -254,7 +268,8 @@ export function createBoneOverlay(
     });
 
     const isKeyJoint = info.canTranslate || info.parentName === null;
-    const baseScale = isKeyJoint ? 1.25 : 1.0;
+    const isFinger = isFingerBoneName(info.name);
+    const baseScale = isKeyJoint ? 1.25 : isFinger ? 0.52 : 1.0;
 
     const jointMesh = new THREE.Mesh(jointGeometry, jointMat);
     jointMesh.name = `BoneJoint_${info.name}`;

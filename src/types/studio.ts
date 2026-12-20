@@ -29,21 +29,245 @@ export interface BoneInfo {
   childCount: number;
 }
 
+export type IKChainId = 'leftArm' | 'rightArm' | 'leftLeg' | 'rightLeg';
+
+export interface IKTargetData {
+  enabled: boolean;
+  /** Target position in character root local space */
+  target: Vec3;
+  /** Optional pole hint offset in character root local space */
+  poleOffset?: Vec3;
+}
+
+export type HandGestureId =
+  | 'relaxed'
+  | 'open'
+  | 'fist'
+  | 'point'
+  | 'wave'
+  | 'thumbsUp'
+  | 'victory'
+  | 'pinch';
+
+export type FaceExpressionId =
+  | 'neutral'
+  | 'happy'
+  | 'sad'
+  | 'angry'
+  | 'fear'
+  | 'surprise'
+  | 'disgust'
+  | 'confusion'
+  | 'excitement'
+  | 'sleepy'
+  | 'pain'
+  | 'wink';
+
+export type PhonemeId =
+  | 'rest'
+  | 'A'
+  | 'E'
+  | 'I'
+  | 'O'
+  | 'U'
+  | 'M'
+  | 'B'
+  | 'P'
+  | 'F'
+  | 'V'
+  | 'L'
+  | 'S'
+  | 'W'
+  | 'TH'
+  | 'SH';
+
+/**
+ * Advanced procedural facial animation parameters (V0.4).
+ * New V0.4 fields are optional on raw/legacy JSON and populated cleanly by sanitize/upgrade helpers.
+ */
+export interface FacePoseData {
+  // Linked / primary eye gaze (retained for V0.3 compatibility)
+  eyeLookX: number; // -1 (left) to +1 (right)
+  eyeLookY: number; // -1 (down) to +1 (up)
+  // Independent left/right eye gaze (V0.4)
+  eyeLeftLookX?: number;
+  eyeLeftLookY?: number;
+  eyeRightLookX?: number;
+  eyeRightLookY?: number;
+  // Eyelids & expression openness
+  blinkLeft: number; // 0 (open) to 1 (closed)
+  blinkRight: number; // 0 (open) to 1 (closed)
+  eyeSquintLeft?: number; // 0 to 1 (lower lid rises, subtle upper lid press)
+  eyeSquintRight?: number; // 0 to 1
+  eyeWidenLeft?: number; // 0 to 1 (wide surprised/fearful eyes)
+  eyeWidenRight?: number; // 0 to 1
+  // Eyebrows: height, tilt rotation, horizontal furrow/spread
+  browLeftRaise: number; // -1 (down) to +1 (up)
+  browRightRaise: number; // -1 (down) to +1 (up)
+  browLeftTilt: number; // -1 (worried/up outer) to +1 (angry/down inner)
+  browRightTilt: number; // -1 to +1
+  browLeftX?: number; // -1 (furrow inward) to +1 (spread outward)
+  browRightX?: number; // -1 (furrow inward) to +1 (spread outward)
+  // Jaw, lips, mouth corners, cheeks
+  mouthOpen: number; // 0 (closed) to 1 (open)
+  jawOpen?: number; // 0 (closed) to 1 (rotated jaw hinge)
+  mouthSmile: number; // -1 (frown) to +1 (smile)
+  mouthWidth: number; // -1 (narrow) to +1 (wide)
+  upperLipRaise?: number; // -1 (pressed down) to +1 (snarl/raised)
+  lowerLipDrop?: number; // 0 (rest) to 1 (lowered exposing teeth)
+  lipStretch?: number; // 0 to 1 (wide horizontal stretch e.g. E/I/fear)
+  lipPucker?: number; // 0 to 1 (rounded forward push e.g. O/U/W)
+  mouthCornerLeft?: number; // -1 (frown) to +1 (smile) offset for asymmetry
+  mouthCornerRight?: number; // -1 (frown) to +1 (smile) offset for asymmetry
+  cheekPuffLeft?: number; // -1 (hollow) to +1 (raised/puffed)
+  cheekPuffRight?: number; // -1 (hollow) to +1 (raised/puffed)
+}
+
+export interface GazeTargetData {
+  enabled: boolean;
+  /** World-space position the character's eyes track toward */
+  target: Vec3;
+  /** Blend strength 0..1 between manual eye look and target gaze */
+  blend?: number;
+}
+
+export interface ProceduralFaceSettings {
+  enabled: boolean;
+  autoBlink: boolean;
+  blinkIntervalSec: number; // e.g. 2.0 .. 7.0
+  blinkDurationSec: number; // e.g. 0.08 .. 0.35
+  eyeSaccades: boolean;
+  saccadeAmount: number; // 0 .. 1
+  microExpression: boolean;
+  microAmount: number; // 0 .. 1
+  asymmetry: boolean;
+  asymmetryAmount: number; // 0 .. 1
+}
+
+export interface PhonemeKeyframe {
+  id: string;
+  frame: number;
+  phoneme: PhonemeId;
+  durationFrames: number;
+  intensity: number; // 0 .. 1
+}
+
+export interface FacialClipKeyframe {
+  frame: number;
+  interpolation: InterpolationMode;
+  facePose: FacePoseData;
+  expressionName?: string;
+}
+
+export interface FacialClipAsset {
+  id: string;
+  name: string;
+  durationFrames: number;
+  fps: number;
+  isBuiltIn: boolean;
+  keyframes: FacialClipKeyframe[];
+  phonemes?: PhonemeKeyframe[];
+}
+
+export type MorphTargetCategory =
+  | 'blink'
+  | 'eyeGaze'
+  | 'squint'
+  | 'brows'
+  | 'jaw'
+  | 'smile'
+  | 'frown'
+  | 'lips'
+  | 'cheeks'
+  | 'viseme'
+  | 'other';
+
+export interface MorphTargetInfo {
+  name: string;
+  meshCount: number;
+  category?: MorphTargetCategory;
+}
+
+export interface DetectedFacialMorphSummary {
+  totalMorphs: number;
+  supportedFeatures: {
+    blink: boolean;
+    eyeGaze: boolean;
+    squint: boolean;
+    brows: boolean;
+    jaw: boolean;
+    smile: boolean;
+    frown: boolean;
+    lips: boolean;
+    cheeks: boolean;
+    visemes: boolean;
+  };
+  /** Mapped logical control -> actual morph target names found on the model */
+  mappings: Record<string, string[]>;
+  convention: 'ARKit' | 'VRM/VRoid' | 'Viseme/RPM' | 'Custom' | 'None';
+}
+
+export interface AnimationClipKeyframe {
+  /** Frame relative to clip start (0 .. durationFrames) */
+  frame: number;
+  interpolation: InterpolationMode;
+  bonePoses?: Record<string, BoneTransformData>;
+  rootOffset?: {
+    position?: Vec3;
+    rotation?: Vec3;
+  };
+  facePose?: FacePoseData;
+}
+
+export type AnimationClipCategory =
+  | 'locomotion'
+  | 'idle'
+  | 'action'
+  | 'social'
+  | 'posture'
+  | 'custom';
+
+export interface AnimationClipAsset {
+  id: string;
+  name: string;
+  category: AnimationClipCategory;
+  durationFrames: number;
+  fps: number;
+  loop: boolean;
+  isBuiltIn: boolean;
+  keyframes: AnimationClipKeyframe[];
+}
+
+export interface AnimationClipInstance {
+  id: string;
+  clipId: string;
+  startFrame: number;
+  durationFrames: number;
+  blendInFrames: number;
+  blendOutFrames: number;
+  weight: number;
+  speed: number;
+  loop: boolean;
+  muted?: boolean;
+}
+
+export type ActiveRigGizmoTarget =
+  | { kind: 'object' }
+  | { kind: 'bone'; boneName: string }
+  | { kind: 'ikTarget'; chainId: IKChainId }
+  | { kind: 'ikPole'; chainId: IKChainId }
+  | { kind: 'gazeTarget' };
+
+export type InspectorTab = 'object' | 'rig' | 'face' | 'animation';
+
 export interface RigInfo {
   kind: 'humanoid_procedural' | 'gltf_skeleton';
   boneCount: number;
   bones: BoneInfo[];
-}
-
-export type IKChainId = 'leftArm' | 'rightArm' | 'leftLeg' | 'rightLeg';
-
-export interface IKTargetData {
-  chainId: IKChainId;
-  enabled: boolean;
-  /** Target position in the character root's local coordinate space (meters) */
-  target: Vec3;
-  /** Optional pole offset hint in local space to control elbow/knee bend direction */
-  poleOffset?: Vec3;
+  hasSkinning?: boolean;
+  fingerBoneCount?: number;
+  morphTargets?: MorphTargetInfo[];
+  facialMorphSummary?: DetectedFacialMorphSummary;
 }
 
 export type SceneObjectKind = 'humanoid' | 'box' | 'sphere' | 'cylinder' | 'gltf';
@@ -71,6 +295,8 @@ export interface ModelMetadata {
   assetGenerator?: string;
   boneCount?: number;
   hasSkeleton?: boolean;
+  hasSkinning?: boolean;
+  morphTargetCount?: number;
 }
 
 export interface SceneObjectData {
@@ -91,16 +317,29 @@ export interface SceneObjectData {
   playEmbeddedClip?: boolean;
   /** Whether the 3D skeleton overlay is shown for this rigged character */
   showSkeleton?: boolean;
-  /** Resting / manually posed local bone transforms (Version 0.2) */
+  /** Resting / manually posed local bone transforms (Version 0.2+) */
   bonePoses?: Record<string, BoneTransformData>;
-  /** Optional analytical 2-bone IK targets (Version 0.2 foundation for procedural humanoid) */
+  /** Optional analytical 2-bone IK targets & pole hints (Version 0.2+) */
   ikTargets?: Partial<Record<IKChainId, IKTargetData>>;
+  /** Procedural facial animation pose (Version 0.3 / 0.4) */
+  facePose?: FacePoseData;
+  /** GLTF / procedural morph target weights by morph name (Version 0.3 / 0.4) */
+  morphWeights?: Record<string, number>;
+  /** Reusable clip layer sequence with crossfade blending (Version 0.3+) */
+  clipLayers?: AnimationClipInstance[];
+  /** World-space eye gaze tracking target (Version 0.4) */
+  gazeTarget?: GazeTargetData;
+  /** Procedural living facial motion settings (Version 0.4) */
+  faceSettings?: ProceduralFaceSettings;
+  /** Dialogue / phoneme lip-sync timeline events (Version 0.4) */
+  phonemeTrack?: PhonemeKeyframe[];
 }
 
 /**
- * Modular keyframe structure (backward-compatible with Version 0.1).
+ * Modular keyframe structure (backward-compatible with Version 0.1, 0.2 and 0.3).
  * `transform` animates the object root; `bonePoses` animates individual skeleton bones;
- * legacy `rigPose` (rotations-only) is auto-migrated into `bonePoses`.
+ * `facePose` animates full facial expressions; `eyePose` / `mouthPose` allow independent
+ * facial sub-tracks; `morphWeights` animates GLTF/mesh morph targets.
  */
 export interface Keyframe {
   frame: number;
@@ -108,6 +347,10 @@ export interface Keyframe {
   interpolation: InterpolationMode;
   bonePoses?: Record<string, BoneTransformData>;
   rigPose?: Record<string, Vec3>;
+  facePose?: FacePoseData;
+  eyePose?: Partial<FacePoseData>;
+  mouthPose?: Partial<FacePoseData>;
+  expressionName?: string;
   morphWeights?: Record<string, number>;
 }
 
@@ -134,6 +377,10 @@ export interface StudioProject {
   objects: SceneObjectData[];
   tracks: Record<string, AnimationTrack>;
   timeline: TimelineConfig;
+  /** User-created reusable body animation clips saved with the project (Version 0.3) */
+  customClips?: AnimationClipAsset[];
+  /** User-created reusable facial animation / lip-sync clips (Version 0.4) */
+  customFaceClips?: FacialClipAsset[];
 }
 
 export interface ProjectSummary {
@@ -214,9 +461,9 @@ export function createId(prefix = 'obj'): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 4;
 
-/** Builds a clean default starter project (schemaVersion 2) with the rigged sample humanoid character and starter wave + motion keyframes. */
+/** Builds a clean default starter project (schemaVersion 3) with the skinned 40-bone humanoid character and starter wave + motion keyframes. */
 export function createDefaultProject(): StudioProject {
   const now = new Date().toISOString();
   const humanoidId = 'char_demo_humanoid';

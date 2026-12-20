@@ -1,12 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Clapperboard, Layers, SlidersHorizontal, X } from 'lucide-react';
 import {
+  ActiveRigGizmoTarget,
+  AnimationClipInstance,
   BoneTransformData,
   CameraPreset,
+  FacePoseData,
+  FacialClipAsset,
+  GazeTargetData,
+  HandGestureId,
   IKChainId,
+  InspectorTab,
   InterpolationMode,
   MobilePanelTab,
+  PhonemeKeyframe,
   PrimitiveKind,
+  ProceduralFaceSettings,
   RigInfo,
   SceneObjectData,
   StudioProject,
@@ -25,17 +34,43 @@ import {
 import { SceneController } from './engine/sceneController';
 import {
   evaluateBonePosesAtFrame,
+  evaluateCombinedFaceAtFrame,
+  evaluateMorphWeightsAtFrame,
   evaluateTrackAtFrame,
   hasBoneKeyframeAtFrame,
+  hasFaceKeyframeAtFrame,
   hasKeyframeAtFrame,
   removeBoneKeyframe,
+  removeFaceKeyframe,
   removeKeyframe,
   updateKeyframeInterpolation,
   upsertBoneKeyframe,
+  upsertEyeKeyframe,
+  upsertFaceKeyframe,
   upsertKeyframe,
+  upsertMorphKeyframe,
+  upsertMouthKeyframe,
   upsertSingleBoneKeyframe,
 } from './engine/animationEngine';
 import { HUMANOID_IK_CHAINS } from './engine/humanoidRig';
+import { buildHandGesturePoses } from './engine/handGestures';
+import {
+  cloneFacePose,
+  composeFinalFacePose,
+  createDefaultFacePose,
+  createDefaultGazeTarget,
+  evaluatePhonemeTrackAtFrame,
+  evaluateProceduralFaceOffset,
+  upgradeFacePose,
+} from './engine/facialRig';
+import { findClipById, getAllClips } from './engine/animationLibrary';
+import {
+  bakeLayersToKeyframes,
+  createCustomClipFromTrack,
+  evaluateBlendPreview,
+  evaluateClipAtLocalFrame,
+  evaluateClipLayersAtFrame,
+} from './engine/clipBlender';
 import { parseGltfBuffer } from './engine/gltfManager';
 import {
   exportProjectToJSON,
@@ -80,11 +115,20 @@ export default function App() {
   const [confirmNewOpen, setConfirmNewOpen] = useState<boolean>(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  // Version 0.2 Rigging State
+  // Version 0.2 & 0.3 Rigging, Face & Animation State
   const [rigInfos, setRigInfos] = useState<Record<string, RigInfo>>({});
   const [selectedBoneName, setSelectedBoneName] = useState<string | null>(null);
-  const [inspectorTab, setInspectorTab] = useState<'object' | 'rig'>('object');
+  const [activeGizmoTarget, setActiveGizmoTarget] = useState<ActiveRigGizmoTarget>({
+    kind: 'object',
+  });
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('object');
   const [liveBonePose, setLiveBonePose] = useState<BoneTransformData | null>(null);
+
+  // Live A <-> B blend preview state
+  const [blendPreviewActive, setBlendPreviewActive] = useState<boolean>(false);
+  const [blendPreviewA, setBlendPreviewA] = useState<string>('builtin_idle');
+  const [blendPreviewB, setBlendPreviewB] = useState<string>('builtin_walk');
+  const [blendPreviewWeight, setBlendPreviewWeight] = useState<number>(0.5);
 
   // Live preview transform (shows gizmo dragging or interpolated keyframe values smoothly)
   const [livePreviewTransform, setLivePreviewTransform] = useState<TransformData | null>(null);
@@ -94,6 +138,13 @@ export default function App() {
   const projectRef = useRef<StudioProject>(project);
   const selectedIdRef = useRef<string | null>(selectedId);
   const selectedBoneRef = useRef<string | null>(selectedBoneName);
+  const activeGizmoRef = useRef<ActiveRigGizmoTarget>(activeGizmoTarget);
+  const blendPreviewRef = useRef({
+    active: blendPreviewActive,
+    clipA: blendPreviewA,
+    clipB: blendPreviewB,
+    weight: blendPreviewWeight,
+  });
   const rigInfosRef = useRef<Record<string, RigInfo>>(rigInfos);
   const currentFrameRef = useRef<number>(currentFrame);
   const isPlayingRef = useRef<boolean>(isPlaying);
@@ -103,6 +154,13 @@ export default function App() {
   projectRef.current = project;
   selectedIdRef.current = selectedId;
   selectedBoneRef.current = selectedBoneName;
+  activeGizmoRef.current = activeGizmoTarget;
+  blendPreviewRef.current = {
+    active: blendPreviewActive,
+    clipA: blendPreviewA,
+    clipB: blendPreviewB,
+    weight: blendPreviewWeight,
+  };
   rigInfosRef.current = rigInfos;
   currentFrameRef.current = currentFrame;
   isPlayingRef.current = isPlaying;
@@ -127,16 +185,80 @@ export default function App() {
     ): {
       transforms: Record<string, TransformData>;
       bonePoses: Record<string, Record<string, BoneTransformData> | null>;
+      facePoses: Record<string, FacePoseData | null>;
+      morphWeights: Record<string, Record<string, number> | null>;
     } => {
       const transforms: Record<string, TransformData> = {};
       const bonePoses: Record<string, Record<string, BoneTransformData> | null> = {};
-      for (const obj of proj.objects) {
+      const facePoses: Record<string, FacePoseData | null> = {};
+      const morphWeights: Record<string, Record<string, number> | null> = {};
+      const allClips = getAllClips(proj.customClips);
+      const bp = blendPreviewRef.current;
+      const selId = selectedIdRef.current;
+
+      const fps = Math.max(1, proj.timeline.fps);
+      const timeSec = frame / fps;
+
+      for (let idx = 0; idx < proj.objects.length; idx++) {
+        const obj = proj.objects[idx];
         const track = proj.tracks[obj.id];
-        const evaluated = evaluateTrackAtFrame(track, frame);
-        transforms[obj.id] = evaluated ?? obj.transform;
-        bonePoses[obj.id] = evaluateBonePosesAtFrame(track, frame);
+        const baseT = evaluateTrackAtFrame(track, frame) ?? obj.transform;
+        let nextT = cloneTransform(baseT);
+
+        // Evaluate clip blend (either live A<->B preview on selected character, or clip layer sequence)
+        let clipEval = null;
+        if (bp.active && selId === obj.id && (obj.kind === 'humanoid' || obj.kind === 'gltf')) {
+          const clipA = allClips.find((c) => c.id === bp.clipA);
+          const clipB = allClips.find((c) => c.id === bp.clipB);
+          if (clipA && clipB) {
+            const norm = (frame % 48) / 48;
+            clipEval = evaluateBlendPreview(clipA, clipB, norm, bp.weight);
+          }
+        } else if (obj.clipLayers && obj.clipLayers.length > 0) {
+          clipEval = evaluateClipLayersAtFrame(obj.clipLayers, allClips, frame);
+        }
+
+        if (clipEval) {
+          nextT.position.x += clipEval.rootOffsetPos.x;
+          nextT.position.y += clipEval.rootOffsetPos.y;
+          nextT.position.z += clipEval.rootOffsetPos.z;
+          nextT.rotation.x += clipEval.rootOffsetRot.x;
+          nextT.rotation.y += clipEval.rootOffsetRot.y;
+          nextT.rotation.z += clipEval.rootOffsetRot.z;
+        }
+        transforms[obj.id] = nextT;
+
+        const trackBones = evaluateBonePosesAtFrame(track, frame);
+        if (clipEval && Object.keys(clipEval.bonePoses).length > 0) {
+          bonePoses[obj.id] = trackBones
+            ? { ...clipEval.bonePoses, ...trackBones }
+            : clipEval.bonePoses;
+        } else {
+          bonePoses[obj.id] = trackBones;
+        }
+
+        const baseFace = evaluateCombinedFaceAtFrame(
+          track,
+          frame,
+          clipEval?.facePose ?? obj.facePose ?? null,
+        );
+        const phonemeEval = evaluatePhonemeTrackAtFrame(obj.phonemeTrack, frame);
+        const procOffset = evaluateProceduralFaceOffset(obj.faceSettings, timeSec, idx + 1);
+        const hasProc = Object.keys(procOffset).length > 0;
+        if (baseFace || phonemeEval || hasProc) {
+          facePoses[obj.id] = composeFinalFacePose({
+            basePose: baseFace ?? createDefaultFacePose(),
+            phonemeEval,
+            proceduralOffset: procOffset,
+          });
+        } else {
+          facePoses[obj.id] = null;
+        }
+
+        const trackMorphs = evaluateMorphWeightsAtFrame(track, frame);
+        morphWeights[obj.id] = trackMorphs ?? obj.morphWeights ?? null;
       }
-      return { transforms, bonePoses };
+      return { transforms, bonePoses, facePoses, morphWeights };
     },
     [],
   );
@@ -151,6 +273,7 @@ export default function App() {
         setSelectedId((prev) => {
           if (prev !== objectId) {
             setSelectedBoneName(null);
+            setActiveGizmoTarget({ kind: 'object' });
             setLiveBonePose(null);
           }
           return objectId;
@@ -160,6 +283,7 @@ export default function App() {
       onSelectBone: (objectId, boneName) => {
         setSelectedId(objectId);
         setSelectedBoneName(boneName);
+        setActiveGizmoTarget(boneName ? { kind: 'bone', boneName } : { kind: 'object' });
         setLiveBonePose(null);
         if (boneName) {
           setInspectorTab('rig');
@@ -169,6 +293,74 @@ export default function App() {
           } else {
             setTransformMode((m) => (m === 'scale' ? 'rotate' : m));
           }
+        }
+      },
+      onSelectIKHandle: (objectId, chainId, role) => {
+        setSelectedId(objectId);
+        setSelectedBoneName(null);
+        setLiveBonePose(null);
+        setActiveGizmoTarget({ kind: role === 'target' ? 'ikTarget' : 'ikPole', chainId });
+        setTransformMode('translate');
+        setInspectorTab('rig');
+      },
+      onIKHandleChange: (objectId, chainId, role, localPosition, isFinal) => {
+        if (isFinal) {
+          setIsPlaying(false);
+          setProject((prev) => ({
+            ...prev,
+            objects: prev.objects.map((o) => {
+              if (o.id !== objectId) return o;
+              const prevChain = o.ikTargets?.[chainId] ?? {
+                enabled: true,
+                target: HUMANOID_IK_CHAINS[chainId].defaultTarget,
+                poleOffset: HUMANOID_IK_CHAINS[chainId].defaultPole,
+              };
+              return {
+                ...o,
+                ikTargets: {
+                  ...(o.ikTargets ?? {}),
+                  [chainId]: {
+                    enabled: true,
+                    target: role === 'target' ? { ...localPosition } : prevChain.target,
+                    poleOffset:
+                      role === 'pole'
+                        ? { ...localPosition }
+                        : prevChain.poleOffset ?? HUMANOID_IK_CHAINS[chainId].defaultPole,
+                  },
+                },
+              };
+            }),
+          }));
+          setHasUnsavedChanges(true);
+        }
+      },
+      onSelectGazeTarget: (objectId) => {
+        setSelectedId(objectId);
+        setSelectedBoneName(null);
+        setLiveBonePose(null);
+        setActiveGizmoTarget({ kind: 'gazeTarget' });
+        setTransformMode('translate');
+        setInspectorTab('face');
+      },
+      onGazeTargetChange: (objectId, worldPosition, isFinal) => {
+        if (isFinal) {
+          setIsPlaying(false);
+          setProject((prev) => ({
+            ...prev,
+            objects: prev.objects.map((o) => {
+              if (o.id !== objectId) return o;
+              const prevGaze = o.gazeTarget ?? createDefaultGazeTarget();
+              return {
+                ...o,
+                gazeTarget: {
+                  ...prevGaze,
+                  enabled: true,
+                  target: { ...worldPosition },
+                },
+              };
+            }),
+          }));
+          setHasUnsavedChanges(true);
         }
       },
       onRigReady: (objectId, rigInfo) => {
@@ -315,17 +507,36 @@ export default function App() {
       evaluated.transforms,
       currentFrameRef.current / fps,
       evaluated.bonePoses,
+      evaluated.facePoses,
+      evaluated.morphWeights,
     );
-  }, [project.objects, project.tracks, project.timeline.fps, evaluateAllAtFrame]);
+  }, [
+    project.objects,
+    project.tracks,
+    project.timeline.fps,
+    project.customClips,
+    blendPreviewActive,
+    blendPreviewA,
+    blendPreviewB,
+    blendPreviewWeight,
+    evaluateAllAtFrame,
+  ]);
 
-  // Sync selection, bone selection, gizmo mode, space, and grid visibility
+  // Sync selection, bone selection, IK handle gizmo target, mode, space, and grid visibility
   useEffect(() => {
-    if (selectedBoneName && selectedId) {
+    if (
+      selectedId &&
+      (activeGizmoTarget.kind === 'ikTarget' ||
+        activeGizmoTarget.kind === 'ikPole' ||
+        activeGizmoTarget.kind === 'gazeTarget')
+    ) {
+      controllerRef.current?.setActiveGizmoTarget(selectedId, activeGizmoTarget);
+    } else if (selectedBoneName && selectedId) {
       controllerRef.current?.setSelectedBone(selectedId, selectedBoneName);
     } else {
       controllerRef.current?.setSelectedObject(selectedId);
     }
-  }, [selectedId, selectedBoneName]);
+  }, [selectedId, selectedBoneName, activeGizmoTarget]);
 
   useEffect(() => {
     controllerRef.current?.setTransformMode(transformMode);
@@ -368,6 +579,8 @@ export default function App() {
             endEval.transforms,
             duration / fps,
             endEval.bonePoses,
+            endEval.facePoses,
+            endEval.morphWeights,
           );
           setCurrentFrame(duration);
           const selIdEnd = selectedIdRef.current;
@@ -385,6 +598,8 @@ export default function App() {
         evaluated.transforms,
         floatFrame / fps,
         evaluated.bonePoses,
+        evaluated.facePoses,
+        evaluated.morphWeights,
       );
 
       const rounded = Math.round(floatFrame);
@@ -420,6 +635,8 @@ export default function App() {
         evaluated.transforms,
         clamped / fps,
         evaluated.bonePoses,
+        evaluated.facePoses,
+        evaluated.morphWeights,
       );
 
       const selId = selectedIdRef.current;
@@ -659,6 +876,7 @@ export default function App() {
   // Version 0.2 Rigging & IK Handlers
   const handleSelectBone = useCallback((boneName: string | null) => {
     setSelectedBoneName(boneName);
+    setActiveGizmoTarget(boneName ? { kind: 'bone', boneName } : { kind: 'object' });
     setLiveBonePose(null);
     const selId = selectedIdRef.current;
     if (boneName && selId) {
@@ -771,15 +989,49 @@ export default function App() {
         objects: prev.objects.map((o) => {
           if (o.id !== objectId) return o;
           const prevTarget = o.ikTargets?.[chainId]?.target ?? def.defaultTarget;
+          const prevPole = o.ikTargets?.[chainId]?.poleOffset ?? def.defaultPole;
           return {
             ...o,
             showSkeleton: enabled ? true : o.showSkeleton,
             ikTargets: {
               ...(o.ikTargets ?? {}),
               [chainId]: {
-                chainId,
                 enabled,
                 target: currentEnd ?? prevTarget,
+                poleOffset: prevPole,
+              },
+            },
+          };
+        }),
+      }));
+      if (!enabled) {
+        setActiveGizmoTarget((prev) =>
+          (prev.kind === 'ikTarget' || prev.kind === 'ikPole') && prev.chainId === chainId
+            ? { kind: 'object' }
+            : prev,
+        );
+      }
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  const handleUpdateIKTarget = useCallback(
+    (objectId: string, chainId: IKChainId, target: Vec3) => {
+      setIsPlaying(false);
+      const def = HUMANOID_IK_CHAINS[chainId];
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) => {
+          if (o.id !== objectId) return o;
+          return {
+            ...o,
+            ikTargets: {
+              ...(o.ikTargets ?? {}),
+              [chainId]: {
+                enabled: o.ikTargets?.[chainId]?.enabled ?? true,
+                target: { ...target },
+                poleOffset: o.ikTargets?.[chainId]?.poleOffset ?? def.defaultPole,
               },
             },
           };
@@ -790,9 +1042,10 @@ export default function App() {
     [],
   );
 
-  const handleUpdateIKTarget = useCallback(
-    (objectId: string, chainId: IKChainId, target: Vec3) => {
+  const handleUpdateIKPole = useCallback(
+    (objectId: string, chainId: IKChainId, poleOffset: Vec3) => {
       setIsPlaying(false);
+      const def = HUMANOID_IK_CHAINS[chainId];
       setProject((prev) => ({
         ...prev,
         objects: prev.objects.map((o) => {
@@ -802,15 +1055,592 @@ export default function App() {
             ikTargets: {
               ...(o.ikTargets ?? {}),
               [chainId]: {
-                chainId,
                 enabled: o.ikTargets?.[chainId]?.enabled ?? true,
-                target: { ...target },
+                target: o.ikTargets?.[chainId]?.target ?? def.defaultTarget,
+                poleOffset: { ...poleOffset },
               },
             },
           };
         }),
       }));
       setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  const handleSelectIKHandle = useCallback(
+    (objectId: string, chainId: IKChainId, role: 'target' | 'pole') => {
+      setSelectedId(objectId);
+      setSelectedBoneName(null);
+      setLiveBonePose(null);
+      setTransformMode('translate');
+      setActiveGizmoTarget({ kind: role === 'target' ? 'ikTarget' : 'ikPole', chainId });
+    },
+    [],
+  );
+
+  const handleApplyHandGesture = useCallback(
+    (objectId: string, gestureId: HandGestureId, side: 'left' | 'right' | 'both') => {
+      const targetObj = projectRef.current.objects.find((o) => o.id === objectId);
+      if (!targetObj) return;
+      const poses = buildHandGesturePoses(gestureId, side);
+      const frame = Math.round(currentFrameRef.current);
+      const mode = projectRef.current.timeline.defaultInterpolation;
+
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) =>
+          o.id === objectId
+            ? { ...o, bonePoses: { ...(o.bonePoses ?? {}), ...poses } }
+            : o,
+        ),
+        tracks: hasBoneKeyframeAtFrame(prev.tracks, objectId, Object.keys(poses)[0], frame)
+          ? upsertBoneKeyframe(prev.tracks, objectId, frame, poses, targetObj.transform, mode)
+          : prev.tracks,
+      }));
+      setHasUnsavedChanges(true);
+      pushToast('info', `Applied "${gestureId}" gesture to ${side} hand${side === 'both' ? 's' : ''}.`);
+    },
+    [pushToast],
+  );
+
+  // Version 0.3 Facial & Morph Target Handlers
+  const handleUpdateFacePose = useCallback((objectId: string, facePose: FacePoseData) => {
+    setIsPlaying(false);
+    controllerRef.current?.applyFacePoseImmediate(objectId, facePose);
+    const frame = Math.round(currentFrameRef.current);
+    setProject((prev) => {
+      const targetObj = prev.objects.find((o) => o.id === objectId);
+      const shouldUpdateKey = hasFaceKeyframeAtFrame(prev.tracks, objectId, frame);
+      return {
+        ...prev,
+        objects: prev.objects.map((o) =>
+          o.id === objectId ? { ...o, facePose: cloneFacePose(facePose) } : o,
+        ),
+        tracks: shouldUpdateKey
+          ? upsertFaceKeyframe(
+              prev.tracks,
+              objectId,
+              frame,
+              facePose,
+              targetObj?.transform ?? createIdentityTransform(),
+              prev.timeline.defaultInterpolation,
+            )
+          : prev.tracks,
+      };
+    });
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleResetFacePose = useCallback(
+    (objectId: string) => {
+      handleUpdateFacePose(objectId, createDefaultFacePose());
+      pushToast('info', 'Reset face expression to neutral.');
+    },
+    [handleUpdateFacePose, pushToast],
+  );
+
+  const handleKeyframeFace = useCallback(
+    (objectId: string, expressionName?: string) => {
+      const targetObj = projectRef.current.objects.find((o) => o.id === objectId);
+      if (!targetObj) return;
+      const frame = Math.round(currentFrameRef.current);
+      const pose = upgradeFacePose(targetObj.facePose);
+      setProject((prev) => ({
+        ...prev,
+        tracks: upsertFaceKeyframe(
+          prev.tracks,
+          objectId,
+          frame,
+          pose,
+          targetObj.transform,
+          prev.timeline.defaultInterpolation,
+          expressionName,
+        ),
+      }));
+      setHasUnsavedChanges(true);
+      pushToast(
+        'success',
+        `Keyframed ${expressionName ? `${expressionName} ` : ''}facial pose at frame ${frame}.`,
+      );
+    },
+    [pushToast],
+  );
+
+  const handleKeyframeEyes = useCallback(
+    (objectId: string) => {
+      const targetObj = projectRef.current.objects.find((o) => o.id === objectId);
+      if (!targetObj) return;
+      const frame = Math.round(currentFrameRef.current);
+      const pose = upgradeFacePose(targetObj.facePose);
+      setProject((prev) => ({
+        ...prev,
+        tracks: upsertEyeKeyframe(
+          prev.tracks,
+          objectId,
+          frame,
+          pose,
+          targetObj.transform,
+          prev.timeline.defaultInterpolation,
+        ),
+      }));
+      setHasUnsavedChanges(true);
+      pushToast('success', `Keyframed eyes & brows at frame ${frame}.`);
+    },
+    [pushToast],
+  );
+
+  const handleKeyframeMouth = useCallback(
+    (objectId: string) => {
+      const targetObj = projectRef.current.objects.find((o) => o.id === objectId);
+      if (!targetObj) return;
+      const frame = Math.round(currentFrameRef.current);
+      const pose = upgradeFacePose(targetObj.facePose);
+      setProject((prev) => ({
+        ...prev,
+        tracks: upsertMouthKeyframe(
+          prev.tracks,
+          objectId,
+          frame,
+          pose,
+          targetObj.transform,
+          prev.timeline.defaultInterpolation,
+        ),
+      }));
+      setHasUnsavedChanges(true);
+      pushToast('success', `Keyframed mouth & jaw at frame ${frame}.`);
+    },
+    [pushToast],
+  );
+
+  const handleUpdateGazeTarget = useCallback(
+    (objectId: string, gaze: GazeTargetData) => {
+      setIsPlaying(false);
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) =>
+          o.id === objectId ? { ...o, gazeTarget: { ...gaze, target: { ...gaze.target } } } : o,
+        ),
+      }));
+      if (!gaze.enabled) {
+        setActiveGizmoTarget((prev) => (prev.kind === 'gazeTarget' ? { kind: 'object' } : prev));
+      }
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  const handleSelectGazeGizmo = useCallback((objectId: string) => {
+    setSelectedId(objectId);
+    setSelectedBoneName(null);
+    setLiveBonePose(null);
+    setTransformMode('translate');
+    setActiveGizmoTarget({ kind: 'gazeTarget' });
+  }, []);
+
+  const handleUpdateFaceSettings = useCallback(
+    (objectId: string, settings: ProceduralFaceSettings) => {
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) =>
+          o.id === objectId ? { ...o, faceSettings: { ...settings } } : o,
+        ),
+      }));
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  const handleUpdatePhonemeTrack = useCallback(
+    (objectId: string, phonemes: PhonemeKeyframe[]) => {
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) =>
+          o.id === objectId
+            ? {
+                ...o,
+                phonemeTrack: [...phonemes].sort((a, b) => a.frame - b.frame),
+              }
+            : o,
+        ),
+      }));
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  const handleApplyFaceClip = useCallback(
+    (objectId: string, clip: FacialClipAsset) => {
+      const targetObj = projectRef.current.objects.find((o) => o.id === objectId);
+      if (!targetObj) return;
+      const baseFrame = Math.round(currentFrameRef.current);
+      setProject((prev) => {
+        let nextTracks = prev.tracks;
+        for (const kf of clip.keyframes) {
+          nextTracks = upsertFaceKeyframe(
+            nextTracks,
+            objectId,
+            baseFrame + Math.round(kf.frame),
+            upgradeFacePose(kf.facePose),
+            targetObj.transform,
+            kf.interpolation,
+            kf.expressionName,
+          );
+        }
+        const shiftedPhonemes: PhonemeKeyframe[] | undefined = clip.phonemes?.length
+          ? [
+              ...(targetObj.phonemeTrack ?? []),
+              ...clip.phonemes.map((p) => ({
+                ...p,
+                id: createId('ph'),
+                frame: baseFrame + p.frame,
+              })),
+            ].sort((a, b) => a.frame - b.frame)
+          : targetObj.phonemeTrack;
+        return {
+          ...prev,
+          tracks: nextTracks,
+          objects: prev.objects.map((o) =>
+            o.id === objectId
+              ? {
+                  ...o,
+                  ...(clip.keyframes[0]
+                    ? { facePose: cloneFacePose(clip.keyframes[0].facePose) }
+                    : {}),
+                  ...(shiftedPhonemes ? { phonemeTrack: shiftedPhonemes } : {}),
+                }
+              : o,
+          ),
+        };
+      });
+      setHasUnsavedChanges(true);
+      pushToast('success', `Applied facial clip "${clip.name}" at frame ${baseFrame}.`);
+    },
+    [pushToast],
+  );
+
+  const handleSaveFaceClip = useCallback(
+    (objectId: string, name: string) => {
+      const proj = projectRef.current;
+      const targetObj = proj.objects.find((o) => o.id === objectId);
+      const track = proj.tracks[objectId];
+      if (!targetObj) return;
+      const faceKeys = (track?.keyframes ?? []).filter(
+        (k) => Boolean(k.facePose || k.eyePose || k.mouthPose),
+      );
+      const phonemes = targetObj.phonemeTrack ?? [];
+      if (faceKeys.length === 0 && phonemes.length === 0) {
+        pushToast('info', 'Add at least one facial keyframe or phoneme before saving a clip.');
+        return;
+      }
+      const startFrame = Math.min(
+        ...(faceKeys.length ? faceKeys.map((k) => k.frame) : [Infinity]),
+        ...(phonemes.length ? phonemes.map((p) => p.frame) : [Infinity]),
+      );
+      const endFrame = Math.max(
+        ...(faceKeys.length ? faceKeys.map((k) => k.frame) : [startFrame + 12]),
+        ...(phonemes.length ? phonemes.map((p) => p.frame + p.durationFrames) : [startFrame + 12]),
+      );
+      const clip: FacialClipAsset = {
+        id: createId('fclip'),
+        name: name.trim() || 'Facial Clip',
+        durationFrames: Math.max(6, Math.round(endFrame - startFrame)),
+        fps: proj.timeline.fps,
+        isBuiltIn: false,
+        keyframes: faceKeys.map((k) => ({
+          frame: Math.max(0, Math.round(k.frame - startFrame)),
+          interpolation: k.interpolation,
+          facePose: cloneFacePose(
+            evaluateCombinedFaceAtFrame(track, k.frame, targetObj.facePose) ??
+              createDefaultFacePose(),
+          ),
+          ...(k.expressionName ? { expressionName: k.expressionName } : {}),
+        })),
+        ...(phonemes.length > 0
+          ? {
+              phonemes: phonemes.map((p) => ({
+                ...p,
+                id: createId('ph'),
+                frame: Math.max(0, p.frame - startFrame),
+              })),
+            }
+          : {}),
+      };
+      setProject((prev) => ({
+        ...prev,
+        customFaceClips: [...(prev.customFaceClips ?? []), clip],
+      }));
+      setHasUnsavedChanges(true);
+      pushToast('success', `Saved facial clip "${clip.name}".`);
+    },
+    [pushToast],
+  );
+
+  const handleDeleteFaceClip = useCallback(
+    (clipId: string) => {
+      setProject((prev) => ({
+        ...prev,
+        customFaceClips: (prev.customFaceClips ?? []).filter((c) => c.id !== clipId),
+      }));
+      setHasUnsavedChanges(true);
+      pushToast('info', 'Deleted custom facial clip.');
+    },
+    [pushToast],
+  );
+
+  const handleRemoveFaceKeyframe = useCallback((objectId: string, frame: number) => {
+    setProject((prev) => ({
+      ...prev,
+      tracks: removeFaceKeyframe(prev.tracks, objectId, frame),
+    }));
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleUpdateMorphWeight = useCallback(
+    (objectId: string, morphName: string, weight: number) => {
+      setIsPlaying(false);
+      setProject((prev) => {
+        const nextObjects = prev.objects.map((o) => {
+          if (o.id !== objectId) return o;
+          const nextWeights = { ...(o.morphWeights ?? {}), [morphName]: weight };
+          controllerRef.current?.applyMorphWeightsImmediate(objectId, nextWeights);
+          return { ...o, morphWeights: nextWeights };
+        });
+        return { ...prev, objects: nextObjects };
+      });
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  const handleKeyframeMorphs = useCallback(
+    (objectId: string) => {
+      const targetObj = projectRef.current.objects.find((o) => o.id === objectId);
+      if (!targetObj?.morphWeights) return;
+      const frame = Math.round(currentFrameRef.current);
+      setProject((prev) => ({
+        ...prev,
+        tracks: upsertMorphKeyframe(
+          prev.tracks,
+          objectId,
+          frame,
+          targetObj.morphWeights!,
+          targetObj.transform,
+          prev.timeline.defaultInterpolation,
+        ),
+      }));
+      setHasUnsavedChanges(true);
+      pushToast('success', `Keyframed morph targets at frame ${frame}.`);
+    },
+    [pushToast],
+  );
+
+  // Version 0.3 Clip Library, Layering & Blending Handlers
+  const handleAddClipLayer = useCallback(
+    (objectId: string, clipId: string, startAtEnd: boolean) => {
+      const clip = findClipById(clipId, projectRef.current.customClips);
+      if (!clip) return;
+      setBlendPreviewActive(false);
+
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) => {
+          if (o.id !== objectId) return o;
+          const prevLayers = o.clipLayers ?? [];
+          let startFrame = Math.round(currentFrameRef.current);
+          const blendFrames = Math.min(8, Math.floor(clip.durationFrames / 3));
+          if (startAtEnd && prevLayers.length > 0) {
+            const last = prevLayers[prevLayers.length - 1];
+            startFrame = Math.max(0, last.startFrame + last.durationFrames - blendFrames);
+          }
+          const newLayer: AnimationClipInstance = {
+            id: createId('layer'),
+            clipId: clip.id,
+            startFrame,
+            durationFrames: clip.durationFrames,
+            blendInFrames: blendFrames,
+            blendOutFrames: blendFrames,
+            weight: 1,
+            speed: 1,
+            loop: clip.loop,
+          };
+          return { ...o, clipLayers: [...prevLayers, newLayer] };
+        }),
+      }));
+      setHasUnsavedChanges(true);
+      pushToast('success', `Added "${clip.name}" clip layer.`);
+    },
+    [pushToast],
+  );
+
+  const handleUpdateClipLayer = useCallback(
+    (objectId: string, layerId: string, patch: Partial<AnimationClipInstance>) => {
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) =>
+          o.id === objectId
+            ? {
+                ...o,
+                clipLayers: (o.clipLayers ?? []).map((l) =>
+                  l.id === layerId ? { ...l, ...patch } : l,
+                ),
+              }
+            : o,
+        ),
+      }));
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  const handleRemoveClipLayer = useCallback((objectId: string, layerId: string) => {
+    setProject((prev) => ({
+      ...prev,
+      objects: prev.objects.map((o) =>
+        o.id === objectId
+          ? { ...o, clipLayers: (o.clipLayers ?? []).filter((l) => l.id !== layerId) }
+          : o,
+      ),
+    }));
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleClearClipLayers = useCallback((objectId: string) => {
+    setProject((prev) => ({
+      ...prev,
+      objects: prev.objects.map((o) => (o.id === objectId ? { ...o, clipLayers: undefined } : o)),
+    }));
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleApplyClipAtCurrentFrame = useCallback(
+    (objectId: string, clipId: string) => {
+      const clip = findClipById(clipId, projectRef.current.customClips);
+      const targetObj = projectRef.current.objects.find((o) => o.id === objectId);
+      if (!clip || !targetObj) return;
+      const evaluated = evaluateClipAtLocalFrame(clip, 0, clip.loop);
+      const frame = Math.round(currentFrameRef.current);
+      setBlendPreviewActive(false);
+
+      setProject((prev) => {
+        let nextTracks = upsertBoneKeyframe(
+          prev.tracks,
+          objectId,
+          frame,
+          evaluated.bonePoses,
+          targetObj.transform,
+          prev.timeline.defaultInterpolation,
+        );
+        if (evaluated.facePose) {
+          nextTracks = upsertFaceKeyframe(
+            nextTracks,
+            objectId,
+            frame,
+            evaluated.facePose,
+            targetObj.transform,
+            prev.timeline.defaultInterpolation,
+          );
+        }
+        return {
+          ...prev,
+          objects: prev.objects.map((o) =>
+            o.id === objectId
+              ? {
+                  ...o,
+                  bonePoses: { ...(o.bonePoses ?? {}), ...evaluated.bonePoses },
+                  ...(evaluated.facePose ? { facePose: evaluated.facePose } : {}),
+                }
+              : o,
+          ),
+          tracks: nextTracks,
+        };
+      });
+      setHasUnsavedChanges(true);
+      pushToast('success', `Stamped "${clip.name}" pose at frame ${frame}.`);
+    },
+    [pushToast],
+  );
+
+  const handleBakeLayersToKeyframes = useCallback(
+    (objectId: string) => {
+      const proj = projectRef.current;
+      const targetObj = proj.objects.find((o) => o.id === objectId);
+      const layers = targetObj?.clipLayers ?? [];
+      if (!targetObj || layers.length === 0) return;
+
+      const start = Math.min(...layers.map((l) => l.startFrame));
+      const end = Math.max(...layers.map((l) => l.startFrame + l.durationFrames));
+      const allClips = getAllClips(proj.customClips);
+      const baked = bakeLayersToKeyframes(layers, allClips, targetObj.transform, start, end, 4);
+      if (baked.length === 0) return;
+
+      setBlendPreviewActive(false);
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) => (o.id === objectId ? { ...o, clipLayers: undefined } : o)),
+        tracks: {
+          ...prev.tracks,
+          [objectId]: {
+            objectId,
+            channel: 'skeleton',
+            keyframes: baked,
+          },
+        },
+      }));
+      setHasUnsavedChanges(true);
+      pushToast('success', `Baked ${baked.length} editable keyframes (${start}f–${end}f).`);
+    },
+    [pushToast],
+  );
+
+  const handleSaveTrackAsClip = useCallback(
+    (objectId: string, name: string) => {
+      const proj = projectRef.current;
+      const targetObj = proj.objects.find((o) => o.id === objectId);
+      const track = proj.tracks[objectId];
+      if (!targetObj || !track) return;
+      const created = createCustomClipFromTrack(
+        name,
+        track,
+        proj.timeline.fps,
+        targetObj.transform,
+        true,
+      );
+      if (!created) return;
+
+      setProject((prev) => ({
+        ...prev,
+        customClips: [...(prev.customClips ?? []), created],
+      }));
+      setHasUnsavedChanges(true);
+      pushToast('success', `Saved custom clip "${created.name}".`);
+    },
+    [pushToast],
+  );
+
+  const handleDeleteCustomClip = useCallback(
+    (clipId: string) => {
+      setProject((prev) => ({
+        ...prev,
+        customClips: (prev.customClips ?? []).filter((c) => c.id !== clipId),
+        objects: prev.objects.map((o) =>
+          o.clipLayers
+            ? { ...o, clipLayers: o.clipLayers.filter((l) => l.clipId !== clipId) }
+            : o,
+        ),
+      }));
+      setHasUnsavedChanges(true);
+      pushToast('info', 'Removed custom animation clip.');
+    },
+    [pushToast],
+  );
+
+  const handleUpdateBlendPreview = useCallback(
+    (patch: { active?: boolean; clipA?: string; clipB?: string; weight?: number }) => {
+      if (patch.active !== undefined) setBlendPreviewActive(patch.active);
+      if (patch.clipA !== undefined) setBlendPreviewA(patch.clipA);
+      if (patch.clipB !== undefined) setBlendPreviewB(patch.clipB);
+      if (patch.weight !== undefined) setBlendPreviewWeight(patch.weight);
     },
     [],
   );
@@ -903,7 +1733,7 @@ export default function App() {
     setLiveBonePose(null);
     setLivePreviewTransform(null);
     setHasUnsavedChanges(true);
-    pushToast('success', `Added rigged ${newObj.name} (20 bones).`);
+    pushToast('success', `Added skinned ${newObj.name} (40 bones).`);
   }, [pushToast]);
 
   const handleAddPrimitive = useCallback(
@@ -1237,6 +2067,25 @@ export default function App() {
     };
   }, [selectedObject, selectedBoneName, selectedRigInfo, liveBonePose, selectedTrack, currentFrame]);
 
+  const displayFacePose: FacePoseData = useMemo(() => {
+    if (!selectedObject) return createDefaultFacePose();
+    const combined = evaluateCombinedFaceAtFrame(
+      selectedTrack,
+      currentFrame,
+      selectedObject.facePose,
+    );
+    return combined ?? createDefaultFacePose();
+  }, [selectedObject, selectedTrack, currentFrame]);
+
+  const displayMorphWeights: Record<string, number> = useMemo(() => {
+    if (!selectedObject) return {};
+    if (selectedTrack) {
+      const animated = evaluateMorphWeightsAtFrame(selectedTrack, currentFrame);
+      if (animated) return animated;
+    }
+    return selectedObject.morphWeights ?? {};
+  }, [selectedObject, selectedTrack, currentFrame]);
+
   const sharedInspectorProps = {
     selectedObject,
     displayTransform,
@@ -1267,7 +2116,45 @@ export default function App() {
     onRemoveBoneKeyframe: handleRemoveBoneKeyframe,
     onToggleIKChain: handleToggleIKChain,
     onUpdateIKTarget: handleUpdateIKTarget,
+    onUpdateIKPole: handleUpdateIKPole,
+    onSelectIKHandle: handleSelectIKHandle,
+    activeGizmoTarget,
     onBakeIKChain: handleBakeIKChain,
+    onApplyHandGesture: handleApplyHandGesture,
+    fps: project.timeline.fps,
+    customFaceClips: project.customFaceClips ?? [],
+    displayFacePose,
+    displayMorphWeights,
+    onUpdateFacePose: handleUpdateFacePose,
+    onResetFacePose: handleResetFacePose,
+    onKeyframeFace: handleKeyframeFace,
+    onKeyframeEyes: handleKeyframeEyes,
+    onKeyframeMouth: handleKeyframeMouth,
+    onRemoveFaceKeyframe: handleRemoveFaceKeyframe,
+    onUpdateMorphWeight: handleUpdateMorphWeight,
+    onKeyframeMorphs: handleKeyframeMorphs,
+    onUpdateGazeTarget: handleUpdateGazeTarget,
+    onSelectGazeGizmo: handleSelectGazeGizmo,
+    onUpdateFaceSettings: handleUpdateFaceSettings,
+    onUpdatePhonemeTrack: handleUpdatePhonemeTrack,
+    onApplyFaceClip: handleApplyFaceClip,
+    onSaveFaceClip: handleSaveFaceClip,
+    onDeleteFaceClip: handleDeleteFaceClip,
+    customClips: project.customClips ?? [],
+    timelineDuration: project.timeline.duration,
+    blendPreviewActive,
+    blendPreviewA,
+    blendPreviewB,
+    blendPreviewWeight,
+    onAddClipLayer: handleAddClipLayer,
+    onUpdateClipLayer: handleUpdateClipLayer,
+    onRemoveClipLayer: handleRemoveClipLayer,
+    onClearClipLayers: handleClearClipLayers,
+    onBakeLayersToKeyframes: handleBakeLayersToKeyframes,
+    onSaveTrackAsClip: handleSaveTrackAsClip,
+    onDeleteCustomClip: handleDeleteCustomClip,
+    onUpdateBlendPreview: handleUpdateBlendPreview,
+    onApplyClipAtCurrentFrame: handleApplyClipAtCurrentFrame,
   };
 
   return (
@@ -1339,6 +2226,7 @@ export default function App() {
               selectedObject ? () => handleToggleSkeleton(selectedObject.id) : undefined
             }
             selectedBoneName={selectedBoneName}
+            activeGizmoTarget={activeGizmoTarget}
             onClearBone={() => handleSelectBone(null)}
           />
 
@@ -1387,6 +2275,7 @@ export default function App() {
           activeInterpolation={activeInterpolation}
           onChangeInterpolation={handleChangeInterpolation}
           selectedBoneName={selectedBoneName}
+          customClips={project.customClips ?? []}
         />
       </div>
 
@@ -1453,6 +2342,7 @@ export default function App() {
                 activeInterpolation={activeInterpolation}
                 onChangeInterpolation={handleChangeInterpolation}
                 selectedBoneName={selectedBoneName}
+                customClips={project.customClips ?? []}
               />
             )}
           </div>

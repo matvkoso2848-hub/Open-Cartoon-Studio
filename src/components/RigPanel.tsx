@@ -12,8 +12,10 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ActiveRigGizmoTarget,
   AnimationTrack,
   BoneTransformData,
+  HandGestureId,
   IKChainId,
   IKTargetData,
   RigInfo,
@@ -22,6 +24,7 @@ import {
 } from '../types/studio';
 import { HUMANOID_IK_CHAINS } from '../engine/humanoidRig';
 import { getBoneKeyframeFrames, hasBoneKeyframeAtFrame } from '../engine/animationEngine';
+import { HAND_GESTURES, isFingerBoneName } from '../engine/handGestures';
 import { AxisInput } from './PropertiesPanel';
 
 interface RigPanelProps {
@@ -41,7 +44,15 @@ interface RigPanelProps {
   onJumpToFrame: (frame: number) => void;
   onToggleIKChain: (objectId: string, chainId: IKChainId, enabled: boolean) => void;
   onUpdateIKTarget: (objectId: string, chainId: IKChainId, target: Vec3) => void;
+  onUpdateIKPole: (objectId: string, chainId: IKChainId, poleOffset: Vec3) => void;
+  onSelectIKHandle: (objectId: string, chainId: IKChainId, role: 'target' | 'pole') => void;
+  activeGizmoTarget: ActiveRigGizmoTarget;
   onBakeIKChain: (objectId: string, chainId: IKChainId) => void;
+  onApplyHandGesture: (
+    objectId: string,
+    gestureId: HandGestureId,
+    side: 'left' | 'right' | 'both',
+  ) => void;
 }
 
 const IK_CHAIN_ORDER: IKChainId[] = ['leftArm', 'rightArm', 'leftLeg', 'rightLeg'];
@@ -63,9 +74,15 @@ export function RigPanel({
   onJumpToFrame,
   onToggleIKChain,
   onUpdateIKTarget,
+  onUpdateIKPole,
+  onSelectIKHandle,
+  activeGizmoTarget,
   onBakeIKChain,
+  onApplyHandGesture,
 }: RigPanelProps) {
   const [search, setSearch] = useState('');
+  const [showFingers, setShowFingers] = useState(false);
+  const [gestureSide, setGestureSide] = useState<'left' | 'right' | 'both'>('both');
   const [ikOpen, setIkOpen] = useState(false);
   const [activeChainId, setActiveChainId] = useState<IKChainId>('rightArm');
 
@@ -74,13 +91,15 @@ export function RigPanel({
   const filteredBones = useMemo(() => {
     if (!rigInfo) return [];
     const q = search.trim().toLowerCase();
-    if (!q) return rigInfo.bones;
-    return rigInfo.bones.filter(
-      (b) =>
+    return rigInfo.bones.filter((b) => {
+      if (!q && !showFingers && isFingerBoneName(b.name)) return false;
+      if (!q) return true;
+      return (
         b.name.toLowerCase().includes(q) ||
-        (b.parentName && b.parentName.toLowerCase().includes(q)),
-    );
-  }, [rigInfo, search]);
+        (b.parentName && b.parentName.toLowerCase().includes(q))
+      );
+    });
+  }, [rigInfo, search, showFingers]);
 
   const selectedBoneInfo = useMemo(() => {
     if (!rigInfo || !selectedBoneName) return null;
@@ -130,10 +149,11 @@ export function RigPanel({
   const isProceduralHumanoid = rigInfo.kind === 'humanoid_procedural';
   const activeChainDef = HUMANOID_IK_CHAINS[activeChainId];
   const activeIK: IKTargetData = selectedObject.ikTargets?.[activeChainId] ?? {
-    chainId: activeChainId,
     enabled: false,
     target: activeChainDef.defaultTarget,
+    poleOffset: activeChainDef.defaultPole,
   };
+  const activePole = activeIK.poleOffset ?? activeChainDef.defaultPole;
 
   const updateBoneRotation = (axis: 'x' | 'y' | 'z', val: number) => {
     if (!selectedBoneName || !selectedBonePose) return;
@@ -159,6 +179,13 @@ export function RigPanel({
     });
   };
 
+  const updatePoleAxis = (axis: 'x' | 'y' | 'z', val: number) => {
+    onUpdateIKPole(selectedObject.id, activeChainId, {
+      ...activePole,
+      [axis]: val,
+    });
+  };
+
   return (
     <div className="studio-scroll flex-1 overflow-y-auto">
       {/* Skeleton Header & Controls */}
@@ -172,7 +199,9 @@ export function RigPanel({
               </span>
             </div>
             <p className="font-mono-num mt-0.5 text-[11px] text-[#8a93a5]">
-              {rigInfo.boneCount} bones · {selectedObject.playEmbeddedClip ? 'Clip active' : 'FK/Pose mode'}
+              {rigInfo.boneCount} bones
+              {rigInfo.hasSkinning ? ' · Skinned' : ''}
+              {rigInfo.fingerBoneCount ? ` · ${rigInfo.fingerBoneCount} fingers` : ''}
             </p>
           </div>
         </div>
@@ -372,11 +401,61 @@ export function RigPanel({
         </section>
       )}
 
+      {/* Hand Gestures (Procedural Humanoid) */}
+      {isProceduralHumanoid && (
+        <section className="border-b border-[#2c313d] p-3">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold text-[#d7dce5]">Hand Gestures</h3>
+            <div className="flex rounded border border-[#2f3644] bg-[#14171d] p-0.5 text-[10px]">
+              {(['left', 'right', 'both'] as const).map((side) => (
+                <button
+                  key={side}
+                  type="button"
+                  onClick={() => setGestureSide(side)}
+                  className={`rounded px-2 py-0.5 capitalize transition-colors ${
+                    gestureSide === side
+                      ? 'bg-amber-500/20 font-medium text-amber-300'
+                      : 'text-[#8a93a5] hover:text-white'
+                  }`}
+                >
+                  {side}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="grid grid-cols-4 gap-1">
+            {HAND_GESTURES.map((g) => (
+              <button
+                key={g.id}
+                type="button"
+                onClick={() => onApplyHandGesture(selectedObject.id, g.id, gestureSide)}
+                className="h-8 rounded border border-[#2f3644] bg-[#14171d] px-1 text-[10px] font-medium text-[#cfd4de] transition-colors hover:border-amber-500/50 hover:text-amber-200 md:h-7"
+              >
+                {g.label}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Searchable Bone Hierarchy Tree */}
       <section className="border-b border-[#2c313d] p-3">
-        <div className="mb-2 flex items-center justify-between">
+        <div className="mb-2 flex items-center justify-between gap-2">
           <h3 className="text-xs font-semibold text-[#d7dce5]">Bone Hierarchy</h3>
-          <span className="text-[11px] text-[#7c8596]">Tap in 3D or list</span>
+          {(rigInfo.fingerBoneCount ?? 0) > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowFingers((v) => !v)}
+              aria-pressed={showFingers}
+              className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                showFingers
+                  ? 'bg-sky-500/20 text-sky-300 ring-1 ring-inset ring-sky-500/40'
+                  : 'bg-[#252a35] text-[#9099ab] hover:text-white'
+              }`}
+            >
+              {showFingers ? 'Hide Fingers' : 'Show Fingers'}
+            </button>
+          )}
         </div>
 
         <div className="relative mb-2">
@@ -528,6 +607,33 @@ export function RigPanel({
 
               {activeIK.enabled && (
                 <>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onSelectIKHandle(selectedObject.id, activeChainId, 'target')}
+                      className={`h-8 rounded border px-2 text-[11px] font-medium transition-colors ${
+                        activeGizmoTarget.kind === 'ikTarget' &&
+                        activeGizmoTarget.chainId === activeChainId
+                          ? 'border-amber-400 bg-amber-500/20 text-amber-200'
+                          : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                      }`}
+                    >
+                      Move Target in 3D
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSelectIKHandle(selectedObject.id, activeChainId, 'pole')}
+                      className={`h-8 rounded border px-2 text-[11px] font-medium transition-colors ${
+                        activeGizmoTarget.kind === 'ikPole' &&
+                        activeGizmoTarget.chainId === activeChainId
+                          ? 'border-amber-400 bg-amber-500/20 text-amber-200'
+                          : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20'
+                      }`}
+                    >
+                      Move Pole in 3D
+                    </button>
+                  </div>
+
                   <div>
                     <div className="mb-1 text-[11px] text-[#96a0b2]">
                       Target Position (local m)
@@ -557,6 +663,35 @@ export function RigPanel({
                     </div>
                   </div>
 
+                  <div>
+                    <div className="mb-1 text-[11px] text-[#96a0b2]">
+                      Pole Hint Position (elbow / knee bend)
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <AxisInput
+                        axis="x"
+                        value={activePole.x}
+                        step={0.05}
+                        ariaLabel={`${activeChainDef.label} IK pole X`}
+                        onChange={(v) => updatePoleAxis('x', v)}
+                      />
+                      <AxisInput
+                        axis="y"
+                        value={activePole.y}
+                        step={0.05}
+                        ariaLabel={`${activeChainDef.label} IK pole Y`}
+                        onChange={(v) => updatePoleAxis('y', v)}
+                      />
+                      <AxisInput
+                        axis="z"
+                        value={activePole.z}
+                        step={0.05}
+                        ariaLabel={`${activeChainDef.label} IK pole Z`}
+                        onChange={(v) => updatePoleAxis('z', v)}
+                      />
+                    </div>
+                  </div>
+
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
@@ -567,13 +702,18 @@ export function RigPanel({
                     </button>
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
                         onUpdateIKTarget(
                           selectedObject.id,
                           activeChainId,
                           activeChainDef.defaultTarget,
-                        )
-                      }
+                        );
+                        onUpdateIKPole(
+                          selectedObject.id,
+                          activeChainId,
+                          activeChainDef.defaultPole,
+                        );
+                      }}
                       className="inline-flex h-8 items-center justify-center rounded border border-[#323947] px-2.5 text-[11px] text-[#b5bcc9] hover:text-white"
                     >
                       Reset
@@ -583,8 +723,8 @@ export function RigPanel({
               )}
 
               <p className="text-[11px] leading-snug text-[#7c8596]">
-                Basic analytical 2-bone solver with hinge clamping. Enable bones overlay to view
-                green target diamonds in the viewport.
+                Tap green target diamonds or cyan pole spheres directly in the 3D viewport to drag
+                hands, feet, elbows, or knees with touch-friendly gizmos.
               </p>
             </div>
           )}

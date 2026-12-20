@@ -12,11 +12,13 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  AnimationClipAsset,
   AnimationTrack,
   InterpolationMode,
   SceneObjectData,
   TimelineConfig,
 } from '../types/studio';
+import { getAllClips } from '../engine/animationLibrary';
 
 interface TimelinePanelProps {
   objects: SceneObjectData[];
@@ -38,6 +40,7 @@ interface TimelinePanelProps {
   onChangeInterpolation: (mode: InterpolationMode) => void;
   hideCollapseToggle?: boolean;
   selectedBoneName?: string | null;
+  customClips?: AnimationClipAsset[];
 }
 
 export function TimelinePanel({
@@ -60,7 +63,9 @@ export function TimelinePanel({
   onChangeInterpolation,
   hideCollapseToggle = false,
   selectedBoneName = null,
+  customClips = [],
 }: TimelinePanelProps) {
+  const allClips = useMemo(() => getAllClips(customClips), [customClips]);
   const scrubberRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
 
@@ -315,25 +320,44 @@ export function TimelinePanel({
             </div>
             {objects.map((obj) => {
               const isSelected = obj.id === selectedId;
-              const kfCount = tracks[obj.id]?.keyframes.length ?? 0;
+              const objTrack = tracks[obj.id];
+              const kfCount = objTrack?.keyframes.length ?? 0;
+              const hasFaceSub =
+                isSelected &&
+                (Boolean(obj.phonemeTrack?.length) ||
+                  Boolean(objTrack?.keyframes.some((k) => k.eyePose || k.mouthPose || k.facePose)));
               return (
-                <button
-                  key={obj.id}
-                  type="button"
-                  onClick={() => onSelectObject(obj.id)}
-                  className={`flex h-8 w-full items-center justify-between gap-1 border-b border-[#232833] px-2.5 text-left text-[11px] transition-colors ${
-                    isSelected
-                      ? 'bg-amber-500/15 font-medium text-amber-200'
-                      : 'text-[#bcc3d0] hover:bg-[#232833]'
-                  }`}
-                >
-                  <span className="truncate">{obj.name}</span>
-                  {kfCount > 0 && (
-                    <span className="font-mono-num shrink-0 text-[10px] text-[#8d96a8]">
-                      {kfCount}
-                    </span>
+                <div key={obj.id}>
+                  <button
+                    type="button"
+                    onClick={() => onSelectObject(obj.id)}
+                    className={`flex h-8 w-full items-center justify-between gap-1 border-b border-[#232833] px-2.5 text-left text-[11px] transition-colors ${
+                      isSelected
+                        ? 'bg-amber-500/15 font-medium text-amber-200'
+                        : 'text-[#bcc3d0] hover:bg-[#232833]'
+                    }`}
+                  >
+                    <span className="truncate">{obj.name}</span>
+                    {kfCount > 0 && (
+                      <span className="font-mono-num shrink-0 text-[10px] text-[#8d96a8]">
+                        {kfCount}
+                      </span>
+                    )}
+                  </button>
+                  {hasFaceSub && (
+                    <>
+                      <div className="flex h-6 items-center border-b border-[#202530] bg-[#161a22] pl-5 pr-2 text-[10px] text-cyan-300/90">
+                        Eyes / Brows
+                      </div>
+                      <div className="flex h-6 items-center border-b border-[#202530] bg-[#161a22] pl-5 pr-2 text-[10px] text-rose-300/90">
+                        Mouth / Jaw
+                      </div>
+                      <div className="flex h-6 items-center border-b border-[#202530] bg-[#161a22] pl-5 pr-2 text-[10px] text-amber-300/90">
+                        Phonemes
+                      </div>
+                    </>
                   )}
-                </button>
+                </div>
               );
             })}
           </div>
@@ -382,56 +406,211 @@ export function TimelinePanel({
                 {objects.map((obj) => {
                   const isSelected = obj.id === selectedId;
                   const track = tracks[obj.id];
+                  const hasFaceSub =
+                    isSelected &&
+                    (Boolean(obj.phonemeTrack?.length) ||
+                      Boolean(track?.keyframes.some((k) => k.eyePose || k.mouthPose || k.facePose)));
                   return (
-                    <div
-                      key={obj.id}
-                      className={`relative h-8 border-b border-[#222731] ${
-                        isSelected ? 'bg-amber-500/[0.06]' : ''
-                      }`}
-                    >
-                      {track?.keyframes
-                        .filter((kf) => kf.frame <= duration)
-                        .map((kf) => {
-                          const pct = Math.max(0, Math.min(100, (kf.frame / duration) * 100));
-                          const isAtPlayhead = kf.frame === roundedFrame && isSelected;
-                          const hasBones = Boolean(
-                            (kf.bonePoses && Object.keys(kf.bonePoses).length > 0) ||
-                              (kf.rigPose && Object.keys(kf.rigPose).length > 0),
+                    <div key={obj.id}>
+                      <div
+                        className={`relative h-8 border-b border-[#222731] ${
+                          isSelected ? 'bg-amber-500/[0.06]' : ''
+                        }`}
+                      >
+                        {/* Blended Clip Layer Bars */}
+                        {obj.clipLayers?.map((layer) => {
+                          if (layer.muted) return null;
+                          const leftPct = Math.max(0, Math.min(100, (layer.startFrame / duration) * 100));
+                          const rightPct = Math.max(
+                            leftPct,
+                            Math.min(100, ((layer.startFrame + layer.durationFrames) / duration) * 100),
                           );
-                          const boneCount = kf.bonePoses
-                            ? Object.keys(kf.bonePoses).length
-                            : kf.rigPose
-                              ? Object.keys(kf.rigPose).length
-                              : 0;
+                          const widthPct = rightPct - leftPct;
+                          if (widthPct <= 0.2) return null;
+                          const clipName =
+                            allClips.find((c) => c.id === layer.clipId)?.name ?? 'Clip';
+                          const fadeInPct = Math.min(
+                            50,
+                            (layer.blendInFrames / Math.max(1, layer.durationFrames)) * 100,
+                          );
+                          const fadeOutPct = Math.min(
+                            50,
+                            (layer.blendOutFrames / Math.max(1, layer.durationFrames)) * 100,
+                          );
                           return (
-                            <button
-                              key={kf.frame}
-                              type="button"
-                              title={`${obj.name} · Frame ${kf.frame} (${kf.interpolation})${hasBones ? ` · ${boneCount} bone${boneCount === 1 ? '' : 's'}` : ''}`}
-                              aria-label={`Jump to keyframe at frame ${kf.frame}`}
-                              onPointerDown={(e) => e.stopPropagation()}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectObject(obj.id);
-                                onSeekFrame(kf.frame);
+                            <div
+                              key={layer.id}
+                              title={`${clipName} (${layer.startFrame}f–${layer.startFrame + layer.durationFrames}f)`}
+                              style={{
+                                left: `${leftPct}%`,
+                                width: `${widthPct}%`,
+                                background: `linear-gradient(90deg, rgba(14,165,233,0.06) 0%, rgba(14,165,233,0.22) ${fadeInPct}%, rgba(14,165,233,0.22) ${100 - fadeOutPct}%, rgba(14,165,233,0.06) 100%)`,
                               }}
-                              style={{ left: `${pct}%` }}
-                              className="group absolute top-1/2 z-10 flex h-8 w-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center"
+                              className="pointer-events-none absolute inset-y-1 flex items-center overflow-hidden rounded border border-sky-400/40 px-1.5"
                             >
-                              <span
-                                className={`h-3 w-3 rotate-45 border transition-transform group-hover:scale-125 ${
-                                  isAtPlayhead
-                                    ? 'border-white bg-amber-300'
-                                    : isSelected
-                                      ? hasBones
-                                        ? 'border-sky-200 bg-sky-400'
-                                        : 'border-amber-200 bg-amber-500'
-                                      : 'border-[#5a6375] bg-[#8f99ad]'
-                                }`}
-                              />
-                            </button>
+                              <span className="truncate text-[9px] font-medium text-sky-200/90">
+                                {clipName}
+                              </span>
+                            </div>
                           );
                         })}
+                        {track?.keyframes
+                          .filter((kf) => kf.frame <= duration)
+                          .map((kf) => {
+                            const pct = Math.max(0, Math.min(100, (kf.frame / duration) * 100));
+                            const isAtPlayhead = kf.frame === roundedFrame && isSelected;
+                            const hasBones = Boolean(
+                              (kf.bonePoses && Object.keys(kf.bonePoses).length > 0) ||
+                                (kf.rigPose && Object.keys(kf.rigPose).length > 0),
+                            );
+                            const hasFace = Boolean(kf.facePose || kf.eyePose || kf.mouthPose);
+                            const boneCount = kf.bonePoses
+                              ? Object.keys(kf.bonePoses).length
+                              : kf.rigPose
+                                ? Object.keys(kf.rigPose).length
+                                : 0;
+                            return (
+                              <button
+                                key={kf.frame}
+                                type="button"
+                                title={`${obj.name} · Frame ${kf.frame} (${kf.interpolation})${hasBones ? ` · ${boneCount} bone${boneCount === 1 ? '' : 's'}` : ''}${hasFace ? ' · face' : ''}${kf.expressionName ? ` (${kf.expressionName})` : ''}`}
+                                aria-label={`Jump to keyframe at frame ${kf.frame}`}
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onSelectObject(obj.id);
+                                  onSeekFrame(kf.frame);
+                                }}
+                                style={{ left: `${pct}%` }}
+                                className="group absolute top-1/2 z-10 flex h-8 w-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center"
+                              >
+                                <span
+                                  className={`h-3 w-3 rotate-45 border transition-transform group-hover:scale-125 ${
+                                    isAtPlayhead
+                                      ? 'border-white bg-amber-300'
+                                      : isSelected
+                                        ? hasBones
+                                          ? 'border-sky-200 bg-sky-400'
+                                          : 'border-amber-200 bg-amber-500'
+                                        : 'border-[#5a6375] bg-[#8f99ad]'
+                                  }`}
+                                />
+                                {hasFace && (
+                                  <span
+                                    aria-hidden="true"
+                                    className="absolute bottom-0.5 h-1 w-1 rounded-full bg-emerald-400"
+                                  />
+                                )}
+                              </button>
+                            );
+                          })}
+                      </div>
+
+                      {hasFaceSub && (
+                        <>
+                          {/* Eyes / Brows Sub-Track */}
+                          <div className="relative h-6 border-b border-[#202530] bg-[#161a22]">
+                            {track?.keyframes
+                              .filter((kf) => kf.frame <= duration && Boolean(kf.eyePose || kf.facePose))
+                              .map((kf) => {
+                                const pct = Math.max(0, Math.min(100, (kf.frame / duration) * 100));
+                                const isExplicit = Boolean(kf.eyePose);
+                                return (
+                                  <button
+                                    key={`eye_${kf.frame}`}
+                                    type="button"
+                                    title={`Eyes/Brows · Frame ${kf.frame}${isExplicit ? ' (eye key)' : ' (full face)'}`}
+                                    aria-label={`Jump to eye keyframe at frame ${kf.frame}`}
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onSelectObject(obj.id);
+                                      onSeekFrame(kf.frame);
+                                    }}
+                                    style={{ left: `${pct}%` }}
+                                    className="group absolute top-1/2 z-10 flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center"
+                                  >
+                                    <span
+                                      className={`h-2 w-2 rotate-45 border transition-transform group-hover:scale-125 ${
+                                        isExplicit
+                                          ? 'border-cyan-100 bg-cyan-400'
+                                          : 'border-cyan-400/70 bg-cyan-500/40'
+                                      }`}
+                                    />
+                                  </button>
+                                );
+                              })}
+                          </div>
+
+                          {/* Mouth / Jaw Sub-Track */}
+                          <div className="relative h-6 border-b border-[#202530] bg-[#161a22]">
+                            {track?.keyframes
+                              .filter((kf) => kf.frame <= duration && Boolean(kf.mouthPose || kf.facePose))
+                              .map((kf) => {
+                                const pct = Math.max(0, Math.min(100, (kf.frame / duration) * 100));
+                                const isExplicit = Boolean(kf.mouthPose);
+                                return (
+                                  <button
+                                    key={`mouth_${kf.frame}`}
+                                    type="button"
+                                    title={`Mouth/Jaw · Frame ${kf.frame}${isExplicit ? ' (mouth key)' : ' (full face)'}`}
+                                    aria-label={`Jump to mouth keyframe at frame ${kf.frame}`}
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onSelectObject(obj.id);
+                                      onSeekFrame(kf.frame);
+                                    }}
+                                    style={{ left: `${pct}%` }}
+                                    className="group absolute top-1/2 z-10 flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center"
+                                  >
+                                    <span
+                                      className={`h-2 w-2 rotate-45 border transition-transform group-hover:scale-125 ${
+                                        isExplicit
+                                          ? 'border-rose-100 bg-rose-400'
+                                          : 'border-rose-400/70 bg-rose-500/40'
+                                      }`}
+                                    />
+                                  </button>
+                                );
+                              })}
+                          </div>
+
+                          {/* Phoneme Lip-Sync Sub-Track */}
+                          <div className="relative h-6 border-b border-[#202530] bg-[#161a22]">
+                            {(obj.phonemeTrack ?? [])
+                              .filter((p) => p.frame <= duration)
+                              .map((p) => {
+                                const leftPct = Math.max(0, Math.min(100, (p.frame / duration) * 100));
+                                const rightPct = Math.max(
+                                  leftPct,
+                                  Math.min(100, ((p.frame + Math.max(1, p.durationFrames)) / duration) * 100),
+                                );
+                                const widthPct = Math.max(1.2, rightPct - leftPct);
+                                return (
+                                  <button
+                                    key={p.id}
+                                    type="button"
+                                    title={`Phoneme ${p.phoneme} (${p.frame}f–${p.frame + p.durationFrames}f, ${Math.round(p.intensity * 100)}%)`}
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onSelectObject(obj.id);
+                                      onSeekFrame(p.frame);
+                                    }}
+                                    style={{
+                                      left: `${leftPct}%`,
+                                      width: `${widthPct}%`,
+                                    }}
+                                    className="absolute inset-y-0.5 flex items-center justify-center overflow-hidden rounded border border-amber-400/60 bg-amber-500/25 px-0.5 text-[9px] font-semibold text-amber-200 hover:bg-amber-500/40"
+                                  >
+                                    <span className="truncate">{p.phoneme}</span>
+                                  </button>
+                                );
+                              })}
+                          </div>
+                        </>
+                      )}
                     </div>
                   );
                 })}

@@ -9,7 +9,13 @@ import {
   RotateCw,
   X,
 } from 'lucide-react';
-import { CameraPreset, TransformMode, TransformSpace } from '../types/studio';
+import {
+  ActiveRigGizmoTarget,
+  CameraPreset,
+  TransformMode,
+  TransformSpace,
+} from '../types/studio';
+import { HUMANOID_IK_CHAINS } from '../engine/humanoidRig';
 
 interface ViewportHUDProps {
   transformMode: TransformMode;
@@ -24,6 +30,7 @@ interface ViewportHUDProps {
   showSkeleton?: boolean;
   onToggleSkeleton?: () => void;
   selectedBoneName?: string | null;
+  activeGizmoTarget?: ActiveRigGizmoTarget;
   onClearBone?: () => void;
 }
 
@@ -59,8 +66,18 @@ export function ViewportHUD({
   showSkeleton = false,
   onToggleSkeleton,
   selectedBoneName = null,
+  activeGizmoTarget,
   onClearBone,
 }: ViewportHUDProps) {
+  const activeChipLabel = selectedBoneName
+    ? selectedBoneName
+    : activeGizmoTarget?.kind === 'gazeTarget'
+      ? 'Eye Gaze Target'
+      : activeGizmoTarget?.kind === 'ikTarget'
+        ? `${HUMANOID_IK_CHAINS[activeGizmoTarget.chainId].label} IK Target`
+        : activeGizmoTarget?.kind === 'ikPole'
+          ? `${HUMANOID_IK_CHAINS[activeGizmoTarget.chainId].label} IK Pole`
+          : null;
   return (
     <>
       {/* Top-left compact gizmo tools (solid dark backing, no backdrop-blur over WebGL) */}
@@ -146,11 +163,11 @@ export function ViewportHUD({
         )}
       </div>
 
-      {/* Active Bone Selection Indicator */}
-      {selectedBoneName && (
+      {/* Active Bone / IK Handle Selection Indicator */}
+      {activeChipLabel && (
         <div className="pointer-events-auto absolute left-2.5 top-12 z-10 flex items-center gap-2 rounded-md border border-amber-500/45 bg-[#1a1d24]/95 px-2.5 py-1 text-[11px] text-amber-200 sm:top-12">
           <Bone className="h-3 w-3 shrink-0 text-amber-400" />
-          <span className="font-medium">{selectedBoneName}</span>
+          <span className="font-medium">{activeChipLabel}</span>
           {onClearBone && (
             <button
               type="button"

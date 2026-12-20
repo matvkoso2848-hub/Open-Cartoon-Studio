@@ -2,16 +2,28 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Bone,
   Diamond,
+  Layers,
   Pause,
   Play,
   RotateCcw,
   SlidersHorizontal,
+  Smile,
   Trash2,
 } from 'lucide-react';
 import {
+  ActiveRigGizmoTarget,
+  AnimationClipAsset,
+  AnimationClipInstance,
   AnimationTrack,
   BoneTransformData,
+  FacePoseData,
+  FacialClipAsset,
+  GazeTargetData,
+  HandGestureId,
   IKChainId,
+  InspectorTab,
+  PhonemeKeyframe,
+  ProceduralFaceSettings,
   RigInfo,
   SceneObjectData,
   TransformData,
@@ -19,6 +31,8 @@ import {
   roundNum,
 } from '../types/studio';
 import { RigPanel } from './RigPanel';
+import { FacePanel } from './FacePanel';
+import { AnimationPanel } from './AnimationPanel';
 
 interface PropertiesPanelProps {
   selectedObject: SceneObjectData | null;
@@ -36,9 +50,9 @@ interface PropertiesPanelProps {
   onRemoveKeyframe: (frame: number) => void;
   onJumpToFrame: (frame: number) => void;
   onUpdateEmbeddedClip: (id: string, clipName: string | null, play: boolean) => void;
-  // Version 0.2 Rigging Props
-  inspectorTab: 'object' | 'rig';
-  onChangeInspectorTab: (tab: 'object' | 'rig') => void;
+  // Version 0.2 & 0.3 Rigging, Face & Animation Props
+  inspectorTab: InspectorTab;
+  onChangeInspectorTab: (tab: InspectorTab) => void;
   rigInfo: RigInfo | null;
   selectedBoneName: string | null;
   selectedBonePose: BoneTransformData | null;
@@ -51,7 +65,60 @@ interface PropertiesPanelProps {
   onRemoveBoneKeyframe: (objectId: string, boneName: string, frame: number) => void;
   onToggleIKChain: (objectId: string, chainId: IKChainId, enabled: boolean) => void;
   onUpdateIKTarget: (objectId: string, chainId: IKChainId, target: Vec3) => void;
+  onUpdateIKPole: (objectId: string, chainId: IKChainId, poleOffset: Vec3) => void;
+  onSelectIKHandle: (objectId: string, chainId: IKChainId, role: 'target' | 'pole') => void;
+  activeGizmoTarget: ActiveRigGizmoTarget;
   onBakeIKChain: (objectId: string, chainId: IKChainId) => void;
+  onApplyHandGesture: (
+    objectId: string,
+    gestureId: HandGestureId,
+    side: 'left' | 'right' | 'both',
+  ) => void;
+  // Facial animation props (V0.3 + V0.4)
+  fps: number;
+  customFaceClips: FacialClipAsset[];
+  displayFacePose: FacePoseData;
+  displayMorphWeights: Record<string, number>;
+  onUpdateFacePose: (objectId: string, facePose: FacePoseData) => void;
+  onResetFacePose: (objectId: string) => void;
+  onKeyframeFace: (objectId: string, expressionName?: string) => void;
+  onKeyframeEyes: (objectId: string) => void;
+  onKeyframeMouth: (objectId: string) => void;
+  onRemoveFaceKeyframe: (objectId: string, frame: number) => void;
+  onUpdateMorphWeight: (objectId: string, morphName: string, weight: number) => void;
+  onKeyframeMorphs: (objectId: string) => void;
+  onUpdateGazeTarget: (objectId: string, gaze: GazeTargetData) => void;
+  onSelectGazeGizmo: (objectId: string) => void;
+  onUpdateFaceSettings: (objectId: string, settings: ProceduralFaceSettings) => void;
+  onUpdatePhonemeTrack: (objectId: string, phonemes: PhonemeKeyframe[]) => void;
+  onApplyFaceClip: (objectId: string, clip: FacialClipAsset) => void;
+  onSaveFaceClip: (objectId: string, name: string) => void;
+  onDeleteFaceClip: (clipId: string) => void;
+  // Clip Library & Blending props
+  customClips: AnimationClipAsset[];
+  timelineDuration: number;
+  blendPreviewActive: boolean;
+  blendPreviewA: string;
+  blendPreviewB: string;
+  blendPreviewWeight: number;
+  onAddClipLayer: (objectId: string, clipId: string, startAtEnd: boolean) => void;
+  onUpdateClipLayer: (
+    objectId: string,
+    layerId: string,
+    patch: Partial<AnimationClipInstance>,
+  ) => void;
+  onRemoveClipLayer: (objectId: string, layerId: string) => void;
+  onClearClipLayers: (objectId: string) => void;
+  onBakeLayersToKeyframes: (objectId: string) => void;
+  onSaveTrackAsClip: (objectId: string, name: string) => void;
+  onDeleteCustomClip: (clipId: string) => void;
+  onUpdateBlendPreview: (patch: {
+    active?: boolean;
+    clipA?: string;
+    clipB?: string;
+    weight?: number;
+  }) => void;
+  onApplyClipAtCurrentFrame: (objectId: string, clipId: string) => void;
 }
 
 const COLOR_SWATCHES = [
@@ -204,7 +271,45 @@ export function PropertiesPanel({
   onRemoveBoneKeyframe,
   onToggleIKChain,
   onUpdateIKTarget,
+  onUpdateIKPole,
+  onSelectIKHandle,
+  activeGizmoTarget,
   onBakeIKChain,
+  onApplyHandGesture,
+  fps,
+  customFaceClips,
+  displayFacePose,
+  displayMorphWeights,
+  onUpdateFacePose,
+  onResetFacePose,
+  onKeyframeFace,
+  onKeyframeEyes,
+  onKeyframeMouth,
+  onRemoveFaceKeyframe,
+  onUpdateMorphWeight,
+  onKeyframeMorphs,
+  onUpdateGazeTarget,
+  onSelectGazeGizmo,
+  onUpdateFaceSettings,
+  onUpdatePhonemeTrack,
+  onApplyFaceClip,
+  onSaveFaceClip,
+  onDeleteFaceClip,
+  customClips,
+  timelineDuration,
+  blendPreviewActive,
+  blendPreviewA,
+  blendPreviewB,
+  blendPreviewWeight,
+  onAddClipLayer,
+  onUpdateClipLayer,
+  onRemoveClipLayer,
+  onClearClipLayers,
+  onBakeLayersToKeyframes,
+  onSaveTrackAsClip,
+  onDeleteCustomClip,
+  onUpdateBlendPreview,
+  onApplyClipAtCurrentFrame,
 }: PropertiesPanelProps) {
   if (!selectedObject || !displayTransform) {
     return (
@@ -235,7 +340,6 @@ export function PropertiesPanel({
   };
 
   const meta = selectedObject.modelMeta;
-  const hasRig = Boolean(rigInfo && rigInfo.boneCount > 0);
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[#1b1f27]">
@@ -264,34 +368,55 @@ export function PropertiesPanel({
         </div>
       </div>
 
-      {/* Segmented Object | Rig Tabs */}
-      <div className="grid shrink-0 grid-cols-2 border-b border-[#2c313d] bg-[#161920] p-1">
+      {/* Segmented Object | Rig | Face | Anim Tabs */}
+      <div className="grid shrink-0 grid-cols-4 border-b border-[#2c313d] bg-[#161920] p-1">
         <button
           type="button"
           onClick={() => onChangeInspectorTab('object')}
-          className={`flex h-8 items-center justify-center gap-1.5 rounded text-xs font-medium transition-colors md:h-7 ${
+          className={`flex h-8 items-center justify-center gap-1 rounded px-1 text-[11px] font-medium transition-colors md:h-7 ${
             inspectorTab === 'object'
               ? 'bg-[#2a303d] text-[#f0f2f6]'
               : 'text-[#8e97a9] hover:text-[#d7dce5]'
           }`}
         >
-          <SlidersHorizontal className="h-3 w-3" />
+          <SlidersHorizontal className="h-3 w-3 shrink-0" />
           <span>Object</span>
         </button>
         <button
           type="button"
           onClick={() => onChangeInspectorTab('rig')}
-          className={`flex h-8 items-center justify-center gap-1.5 rounded text-xs font-medium transition-colors md:h-7 ${
+          className={`flex h-8 items-center justify-center gap-1 rounded px-1 text-[11px] font-medium transition-colors md:h-7 ${
             inspectorTab === 'rig'
               ? 'bg-[#2a303d] text-amber-300'
               : 'text-[#8e97a9] hover:text-[#d7dce5]'
           }`}
         >
-          <Bone className="h-3 w-3" />
+          <Bone className="h-3 w-3 shrink-0" />
           <span>Rig</span>
-          {hasRig && rigInfo && (
-            <span className="font-mono-num text-[10px] text-[#8a93a5]">{rigInfo.boneCount}</span>
-          )}
+        </button>
+        <button
+          type="button"
+          onClick={() => onChangeInspectorTab('face')}
+          className={`flex h-8 items-center justify-center gap-1 rounded px-1 text-[11px] font-medium transition-colors md:h-7 ${
+            inspectorTab === 'face'
+              ? 'bg-[#2a303d] text-amber-300'
+              : 'text-[#8e97a9] hover:text-[#d7dce5]'
+          }`}
+        >
+          <Smile className="h-3 w-3 shrink-0" />
+          <span>Face</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onChangeInspectorTab('animation')}
+          className={`flex h-8 items-center justify-center gap-1 rounded px-1 text-[11px] font-medium transition-colors md:h-7 ${
+            inspectorTab === 'animation'
+              ? 'bg-[#2a303d] text-amber-300'
+              : 'text-[#8e97a9] hover:text-[#d7dce5]'
+          }`}
+        >
+          <Layers className="h-3 w-3 shrink-0" />
+          <span>Anim</span>
         </button>
       </div>
 
@@ -313,7 +438,60 @@ export function PropertiesPanel({
           onJumpToFrame={onJumpToFrame}
           onToggleIKChain={onToggleIKChain}
           onUpdateIKTarget={onUpdateIKTarget}
+          onUpdateIKPole={onUpdateIKPole}
+          onSelectIKHandle={onSelectIKHandle}
+          activeGizmoTarget={activeGizmoTarget}
           onBakeIKChain={onBakeIKChain}
+          onApplyHandGesture={onApplyHandGesture}
+        />
+      ) : inspectorTab === 'face' ? (
+        <FacePanel
+          selectedObject={selectedObject}
+          rigInfo={rigInfo}
+          tracks={tracks}
+          displayFacePose={displayFacePose}
+          displayMorphWeights={displayMorphWeights}
+          currentFrame={currentFrame}
+          fps={fps}
+          activeGizmoTarget={activeGizmoTarget}
+          customFaceClips={customFaceClips}
+          onUpdateFacePose={onUpdateFacePose}
+          onResetFacePose={onResetFacePose}
+          onKeyframeFace={onKeyframeFace}
+          onKeyframeEyes={onKeyframeEyes}
+          onKeyframeMouth={onKeyframeMouth}
+          onRemoveFaceKeyframe={onRemoveFaceKeyframe}
+          onJumpToFrame={onJumpToFrame}
+          onUpdateMorphWeight={onUpdateMorphWeight}
+          onKeyframeMorphs={onKeyframeMorphs}
+          onUpdateGazeTarget={onUpdateGazeTarget}
+          onSelectGazeGizmo={onSelectGazeGizmo}
+          onUpdateFaceSettings={onUpdateFaceSettings}
+          onUpdatePhonemeTrack={onUpdatePhonemeTrack}
+          onApplyFaceClip={onApplyFaceClip}
+          onSaveFaceClip={onSaveFaceClip}
+          onDeleteFaceClip={onDeleteFaceClip}
+        />
+      ) : inspectorTab === 'animation' ? (
+        <AnimationPanel
+          selectedObject={selectedObject}
+          track={track}
+          customClips={customClips}
+          currentFrame={currentFrame}
+          timelineDuration={timelineDuration}
+          blendPreviewActive={blendPreviewActive}
+          blendPreviewA={blendPreviewA}
+          blendPreviewB={blendPreviewB}
+          blendPreviewWeight={blendPreviewWeight}
+          onAddClipLayer={onAddClipLayer}
+          onUpdateClipLayer={onUpdateClipLayer}
+          onRemoveClipLayer={onRemoveClipLayer}
+          onClearClipLayers={onClearClipLayers}
+          onBakeLayersToKeyframes={onBakeLayersToKeyframes}
+          onSaveTrackAsClip={onSaveTrackAsClip}
+          onDeleteCustomClip={onDeleteCustomClip}
+          onUpdateBlendPreview={onUpdateBlendPreview}
+          onApplyClipAtCurrentFrame={onApplyClipAtCurrentFrame}
         />
       ) : (
       /* Scrollable Inspector Body */

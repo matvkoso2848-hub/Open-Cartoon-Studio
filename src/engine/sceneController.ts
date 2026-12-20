@@ -3,8 +3,10 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
+  ActiveRigGizmoTarget,
   BoneTransformData,
   CameraPreset,
+  FacePoseData,
   IKChainId,
   IKTargetData,
   RigInfo,
@@ -12,6 +14,7 @@ import {
   TransformData,
   TransformMode,
   TransformSpace,
+  Vec3,
   roundNum,
 } from '../types/studio';
 import {
@@ -30,6 +33,15 @@ import {
   inspectSkeleton,
 } from './rigInspector';
 import { getChainEndLocalPosition, solveChainOnRig } from './ikSolver';
+import { HUMANOID_IK_CHAINS } from './humanoidRig';
+import {
+  applyFacePoseToHumanoid,
+  applyMappedFaceToGLTF,
+  applyMorphWeightsToObject,
+  composeFinalFacePose,
+  computeGazeLookForTarget,
+  createDefaultFacePose,
+} from './facialRig';
 
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
@@ -45,6 +57,16 @@ export interface SceneControllerCallbacks {
     boneTransform: BoneTransformData,
     isFinal: boolean,
   ) => void;
+  onSelectIKHandle?: (objectId: string, chainId: IKChainId, role: 'target' | 'pole') => void;
+  onIKHandleChange?: (
+    objectId: string,
+    chainId: IKChainId,
+    role: 'target' | 'pole',
+    localPosition: Vec3,
+    isFinal: boolean,
+  ) => void;
+  onSelectGazeTarget?: (objectId: string) => void;
+  onGazeTargetChange?: (objectId: string, worldPosition: Vec3, isFinal: boolean) => void;
   onContextLost: (lost: boolean) => void;
   onAssetMetaUpdate?: (objectId: string, meta: SceneObjectData['modelMeta']) => void;
   onAssetLoadError?: (objectId: string, objectName: string, reason: string) => void;
@@ -60,8 +82,12 @@ interface ManagedEntry {
   rig: InspectedRig | null;
   boneOverlay: BoneOverlayHandle | null;
   ikMarkers: Map<IKChainId, THREE.Mesh>;
+  ikPoleMarkers: Map<IKChainId, THREE.Mesh>;
+  gazeMarker?: THREE.Mesh;
   /** Last animated bone poses applied from the timeline so manual pose refreshes remain consistent */
   lastAnimatedBonePoses: Record<string, BoneTransformData> | null;
+  lastAnimatedFacePose: FacePoseData | null;
+  lastAnimatedMorphWeights: Record<string, number> | null;
 }
 
 interface CameraGoal {
@@ -75,6 +101,8 @@ const _raycaster = new THREE.Raycaster();
 const _box = new THREE.Box3();
 const _center = new THREE.Vector3();
 const _size = new THREE.Vector3();
+const _headWorldPos = new THREE.Vector3();
+const _headWorldQuat = new THREE.Quaternion();
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -118,6 +146,7 @@ export class SceneController {
   private failedAssets = new Set<string>();
   private selectedId: string | null = null;
   private selectedBoneName: string | null = null;
+  private activeGizmoTarget: ActiveRigGizmoTarget = { kind: 'object' };
   private transformMode: TransformMode = 'translate';
   private transformSpace: TransformSpace = 'world';
   private isDraggingGizmo = false;
@@ -125,6 +154,8 @@ export class SceneController {
   private cameraGoal: CameraGoal | null = null;
   private isCoarsePointer: boolean;
   private ikMarkerGeometry: THREE.OctahedronGeometry;
+  private ikPoleGeometry: THREE.SphereGeometry;
+  private gazeMarkerGeometry: THREE.TorusGeometry;
 
   private activePointers = new Set<number>();
   private hadMultiTouch = false;
@@ -156,7 +187,9 @@ export class SceneController {
       typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(pointer: coarse)').matches;
-    this.ikMarkerGeometry = new THREE.OctahedronGeometry(0.068, 0);
+    this.ikMarkerGeometry = new THREE.OctahedronGeometry(0.072, 0);
+    this.ikPoleGeometry = new THREE.SphereGeometry(0.048, 12, 10);
+    this.gazeMarkerGeometry = new THREE.TorusGeometry(0.065, 0.012, 8, 20);
 
     const width = Math.max(1, container.clientWidth);
     const height = Math.max(1, container.clientHeight);
@@ -315,7 +348,46 @@ export class SceneController {
       } else if (this.selectedId) {
         const entry = this.entries.get(this.selectedId);
         if (entry) {
-          if (this.selectedBoneName && entry.rig) {
+          if (this.activeGizmoTarget.kind === 'gazeTarget' && entry.gazeMarker) {
+            const worldPos: Vec3 = {
+              x: roundNum(entry.gazeMarker.position.x, 3),
+              y: roundNum(entry.gazeMarker.position.y, 3),
+              z: roundNum(entry.gazeMarker.position.z, 3),
+            };
+            entry.data = {
+              ...entry.data,
+              gazeTarget: {
+                enabled: true,
+                target: worldPos,
+                blend: entry.data.gazeTarget?.blend ?? 1,
+              },
+            };
+            this.applyEntryFaceAndMorphs(
+              entry,
+              entry.lastAnimatedFacePose,
+              entry.lastAnimatedMorphWeights,
+            );
+            this.callbacks.onGazeTargetChange?.(this.selectedId, worldPos, true);
+          } else if (
+            this.activeGizmoTarget.kind === 'ikTarget' ||
+            this.activeGizmoTarget.kind === 'ikPole'
+          ) {
+            const chainId = this.activeGizmoTarget.chainId;
+            const role = this.activeGizmoTarget.kind === 'ikTarget' ? 'target' : 'pole';
+            const marker =
+              role === 'target'
+                ? entry.ikMarkers.get(chainId)
+                : entry.ikPoleMarkers.get(chainId);
+            if (marker) {
+              const localPos: Vec3 = {
+                x: roundNum(marker.position.x, 3),
+                y: roundNum(marker.position.y, 3),
+                z: roundNum(marker.position.z, 3),
+              };
+              this.applyLiveIKHandleSolve(entry, chainId, role, localPos);
+              this.callbacks.onIKHandleChange?.(this.selectedId, chainId, role, localPos, true);
+            }
+          } else if (this.selectedBoneName && entry.rig) {
             const bonePose = this.readBonePose(entry, this.selectedBoneName);
             if (bonePose) {
               this.callbacks.onBoneTransformChange?.(
@@ -342,7 +414,46 @@ export class SceneController {
       if (!this.isDraggingGizmo || !this.selectedId) return;
       const entry = this.entries.get(this.selectedId);
       if (entry) {
-        if (this.selectedBoneName && entry.rig) {
+        if (this.activeGizmoTarget.kind === 'gazeTarget' && entry.gazeMarker) {
+          const worldPos: Vec3 = {
+            x: roundNum(entry.gazeMarker.position.x, 3),
+            y: roundNum(entry.gazeMarker.position.y, 3),
+            z: roundNum(entry.gazeMarker.position.z, 3),
+          };
+          entry.data = {
+            ...entry.data,
+            gazeTarget: {
+              enabled: true,
+              target: worldPos,
+              blend: entry.data.gazeTarget?.blend ?? 1,
+            },
+          };
+          this.applyEntryFaceAndMorphs(
+            entry,
+            entry.lastAnimatedFacePose,
+            entry.lastAnimatedMorphWeights,
+          );
+          this.callbacks.onGazeTargetChange?.(this.selectedId, worldPos, false);
+        } else if (
+          this.activeGizmoTarget.kind === 'ikTarget' ||
+          this.activeGizmoTarget.kind === 'ikPole'
+        ) {
+          const chainId = this.activeGizmoTarget.chainId;
+          const role = this.activeGizmoTarget.kind === 'ikTarget' ? 'target' : 'pole';
+          const marker =
+            role === 'target'
+              ? entry.ikMarkers.get(chainId)
+              : entry.ikPoleMarkers.get(chainId);
+          if (marker) {
+            const localPos: Vec3 = {
+              x: roundNum(marker.position.x, 3),
+              y: roundNum(marker.position.y, 3),
+              z: roundNum(marker.position.z, 3),
+            };
+            this.applyLiveIKHandleSolve(entry, chainId, role, localPos);
+            this.callbacks.onIKHandleChange?.(this.selectedId, chainId, role, localPos, false);
+          }
+        } else if (this.selectedBoneName && entry.rig) {
           entry.boneOverlay?.update();
           this.updateSelectionHelper();
           const bonePose = this.readBonePose(entry, this.selectedBoneName);
@@ -558,6 +669,54 @@ export class SceneController {
     }
   }
 
+  private applyLiveIKHandleSolve(
+    entry: ManagedEntry,
+    chainId: IKChainId,
+    role: 'target' | 'pole',
+    localPos: Vec3,
+  ): void {
+    if (!entry.rig || entry.rig.info.kind !== 'humanoid_procedural') return;
+    const prev = entry.data.ikTargets?.[chainId];
+    if (!prev) return;
+    const nextCfg: IKTargetData = {
+      enabled: prev.enabled,
+      target: role === 'target' ? localPos : prev.target,
+      poleOffset:
+        role === 'pole'
+          ? localPos
+          : prev.poleOffset ?? HUMANOID_IK_CHAINS[chainId].defaultPole,
+    };
+    entry.data = {
+      ...entry.data,
+      ikTargets: {
+        ...(entry.data.ikTargets ?? {}),
+        [chainId]: nextCfg,
+      },
+    };
+    solveChainOnRig(entry.root, entry.rig, chainId, nextCfg);
+    entry.root.updateMatrixWorld(true);
+    entry.boneOverlay?.update();
+    this.updateSelectionHelper();
+  }
+
+  private disposeEntryIKMarkers(entry: ManagedEntry): void {
+    for (const marker of entry.ikMarkers.values()) {
+      (marker.material as THREE.Material).dispose();
+      marker.removeFromParent();
+    }
+    entry.ikMarkers.clear();
+    for (const pole of entry.ikPoleMarkers.values()) {
+      (pole.material as THREE.Material).dispose();
+      pole.removeFromParent();
+    }
+    entry.ikPoleMarkers.clear();
+    if (entry.gazeMarker) {
+      (entry.gazeMarker.material as THREE.Material).dispose();
+      entry.gazeMarker.removeFromParent();
+      entry.gazeMarker = undefined;
+    }
+  }
+
   private syncEntryIKMarkers(entry: ManagedEntry): void {
     const showOverlay = Boolean(entry.data.showSkeleton && entry.data.visible);
     const targets = entry.data.ikTargets ?? {};
@@ -569,6 +728,33 @@ export class SceneController {
       } else {
         marker.visible = showOverlay;
         marker.position.set(cfg.target.x, cfg.target.y, cfg.target.z);
+        const isActive =
+          this.selectedId === entry.data.id &&
+          this.activeGizmoTarget.kind === 'ikTarget' &&
+          this.activeGizmoTarget.chainId === chainId;
+        marker.scale.setScalar(isActive ? 1.35 : 1.0);
+        (marker.material as THREE.MeshBasicMaterial).color.setHex(
+          isActive ? 0xf59e0b : 0x34d399,
+        );
+      }
+    }
+
+    for (const [chainId, pole] of Array.from(entry.ikPoleMarkers.entries())) {
+      const cfg = targets[chainId];
+      if (!cfg || !cfg.enabled) {
+        pole.visible = false;
+      } else {
+        const p = cfg.poleOffset ?? HUMANOID_IK_CHAINS[chainId].defaultPole;
+        pole.visible = showOverlay;
+        pole.position.set(p.x, p.y, p.z);
+        const isActive =
+          this.selectedId === entry.data.id &&
+          this.activeGizmoTarget.kind === 'ikPole' &&
+          this.activeGizmoTarget.chainId === chainId;
+        pole.scale.setScalar(isActive ? 1.35 : 1.0);
+        (pole.material as THREE.MeshBasicMaterial).color.setHex(
+          isActive ? 0xf59e0b : 0x22d3ee,
+        );
       }
     }
 
@@ -581,18 +767,119 @@ export class SceneController {
           depthTest: false,
           depthWrite: false,
           transparent: true,
-          opacity: 0.9,
+          opacity: 0.94,
           wireframe: true,
         });
         marker = new THREE.Mesh(this.ikMarkerGeometry, mat);
         marker.name = `IKTarget_${chainId}`;
         marker.renderOrder = 1005;
         marker.userData.isIKMarker = true;
+        marker.userData.studioObjectId = entry.data.id;
+        marker.userData.studioIKChainId = chainId;
+        marker.userData.studioIKRole = 'target';
         entry.root.add(marker);
         entry.ikMarkers.set(chainId, marker);
       }
       marker.position.set(cfg.target.x, cfg.target.y, cfg.target.z);
       marker.visible = showOverlay;
+
+      let pole = entry.ikPoleMarkers.get(chainId);
+      if (!pole) {
+        const pMat = new THREE.MeshBasicMaterial({
+          color: 0x22d3ee,
+          depthTest: false,
+          depthWrite: false,
+          transparent: true,
+          opacity: 0.88,
+        });
+        pole = new THREE.Mesh(this.ikPoleGeometry, pMat);
+        pole.name = `IKPole_${chainId}`;
+        pole.renderOrder = 1004;
+        pole.userData.isIKMarker = true;
+        pole.userData.studioObjectId = entry.data.id;
+        pole.userData.studioIKChainId = chainId;
+        pole.userData.studioIKRole = 'pole';
+        entry.root.add(pole);
+        entry.ikPoleMarkers.set(chainId, pole);
+      }
+      const p = cfg.poleOffset ?? HUMANOID_IK_CHAINS[chainId].defaultPole;
+      pole.position.set(p.x, p.y, p.z);
+      pole.visible = showOverlay;
+    }
+
+    // Sync world-space 3D Gaze Target ring marker
+    const gaze = entry.data.gazeTarget;
+    if (gaze && gaze.enabled && entry.data.visible) {
+      if (!entry.gazeMarker) {
+        const gMat = new THREE.MeshBasicMaterial({
+          color: 0xf472b6,
+          depthTest: false,
+          depthWrite: false,
+          transparent: true,
+          opacity: 0.92,
+        });
+        const gMesh = new THREE.Mesh(this.gazeMarkerGeometry, gMat);
+        gMesh.name = `GazeTarget_${entry.data.id}`;
+        gMesh.renderOrder = 1006;
+        gMesh.userData.isGazeMarker = true;
+        gMesh.userData.studioObjectId = entry.data.id;
+        this.scene.add(gMesh);
+        entry.gazeMarker = gMesh;
+      }
+      entry.gazeMarker.visible = true;
+      entry.gazeMarker.position.set(gaze.target.x, gaze.target.y, gaze.target.z);
+      const isGazeActive =
+        this.selectedId === entry.data.id && this.activeGizmoTarget.kind === 'gazeTarget';
+      entry.gazeMarker.scale.setScalar(isGazeActive ? 1.35 : 1.0);
+      (entry.gazeMarker.material as THREE.MeshBasicMaterial).color.setHex(
+        isGazeActive ? 0xf59e0b : 0xf472b6,
+      );
+    } else if (entry.gazeMarker) {
+      entry.gazeMarker.visible = false;
+    }
+  }
+
+  private applyEntryFaceAndMorphs(
+    entry: ManagedEntry,
+    faceOverride: FacePoseData | null,
+    morphOverride: Record<string, number> | null,
+  ): void {
+    const baseFace = faceOverride ?? entry.data.facePose;
+    let resolvedFace = baseFace ?? null;
+
+    // Layer live 3D gaze tracking when enabled for this character
+    const gaze = entry.data.gazeTarget;
+    if (gaze && gaze.enabled && entry.data.kind === 'humanoid') {
+      const headNode = entry.rig?.boneMap.get('Head') ?? entry.root;
+      entry.root.updateMatrixWorld(true);
+      headNode.getWorldPosition(_headWorldPos);
+      headNode.getWorldQuaternion(_headWorldQuat);
+      const gazeLook = computeGazeLookForTarget(
+        { x: _headWorldPos.x, y: _headWorldPos.y, z: _headWorldPos.z },
+        _headWorldQuat,
+        gaze.target,
+      );
+      resolvedFace = composeFinalFacePose({
+        basePose: baseFace ?? createDefaultFacePose(),
+        gazeLook,
+        gazeBlend: gaze.blend ?? 1,
+      });
+    }
+
+    if (entry.data.kind === 'humanoid') {
+      applyFacePoseToHumanoid(entry.root, resolvedFace ?? createDefaultFacePose());
+    } else if (
+      entry.data.kind === 'gltf' &&
+      resolvedFace &&
+      entry.rig?.info.facialMorphSummary &&
+      !entry.data.playEmbeddedClip
+    ) {
+      applyMappedFaceToGLTF(entry.root, resolvedFace, entry.rig.info.facialMorphSummary);
+    }
+
+    const morphs = morphOverride ?? entry.data.morphWeights;
+    if (morphs && Object.keys(morphs).length > 0) {
+      applyMorphWeightsToObject(entry.root, morphs);
     }
   }
 
@@ -628,13 +915,18 @@ export class SceneController {
       }
     }
 
-    // 3. Timeline animated bone keyframes override base/IK pose
+    // 3. Timeline / blended clip bone poses override base/IK pose
     if (animatedOverride) {
       for (const [boneName, pose] of Object.entries(animatedOverride)) {
         this.applySingleBonePose(entry, boneName, pose);
       }
     }
 
+    this.applyEntryFaceAndMorphs(
+      entry,
+      entry.lastAnimatedFacePose,
+      entry.lastAnimatedMorphWeights,
+    );
     this.syncEntryIKMarkers(entry);
     entry.root.updateMatrixWorld(true);
     entry.boneOverlay?.update();
@@ -646,6 +938,41 @@ export class SceneController {
     _pointerNdc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
 
     _raycaster.setFromCamera(_pointerNdc, this.camera);
+
+    // 0. Highest priority pick on visible interactive IK target / pole / gaze markers
+    const ikHandleTargets: THREE.Object3D[] = [];
+    this.entries.forEach((entry) => {
+      if (!entry.data.visible) return;
+      if (entry.gazeMarker && entry.gazeMarker.visible) {
+        ikHandleTargets.push(entry.gazeMarker);
+      }
+      if (!entry.data.showSkeleton) return;
+      for (const m of entry.ikMarkers.values()) {
+        if (m.visible) ikHandleTargets.push(m);
+      }
+      for (const p of entry.ikPoleMarkers.values()) {
+        if (p.visible) ikHandleTargets.push(p);
+      }
+    });
+    if (ikHandleTargets.length > 0) {
+      const ikHits = _raycaster.intersectObjects(ikHandleTargets, false);
+      if (ikHits.length > 0) {
+        const hitObj = ikHits[0].object;
+        const oid = hitObj.userData?.studioObjectId;
+        if (hitObj.userData?.isGazeMarker && typeof oid === 'string' && this.entries.has(oid)) {
+          this.callbacks.onSelectObject(oid);
+          this.callbacks.onSelectGazeTarget?.(oid);
+          return;
+        }
+        const chainId = hitObj.userData?.studioIKChainId as IKChainId | undefined;
+        const role = hitObj.userData?.studioIKRole as 'target' | 'pole' | undefined;
+        if (typeof oid === 'string' && chainId && role && this.entries.has(oid)) {
+          this.callbacks.onSelectObject(oid);
+          this.callbacks.onSelectIKHandle?.(oid, chainId, role);
+          return;
+        }
+      }
+    }
 
     // 1. Priority pick on visible skeleton bone joints/links (easy X-ray tapping on Android)
     const boneTargets: THREE.Object3D[] = [];
@@ -732,11 +1059,7 @@ export class SceneController {
           entry.boneOverlay.dispose();
           entry.boneOverlay = null;
         }
-        for (const marker of entry.ikMarkers.values()) {
-          (marker.material as THREE.Material).dispose();
-          marker.removeFromParent();
-        }
-        entry.ikMarkers.clear();
+        this.disposeEntryIKMarkers(entry);
         if (entry.mixer) {
           entry.mixer.stopAllAction();
         }
@@ -758,6 +1081,9 @@ export class SceneController {
         const prevPlay = existing.data.playEmbeddedClip;
         const prevPoses = existing.data.bonePoses;
         const prevIK = existing.data.ikTargets;
+        const prevFace = existing.data.facePose;
+        const prevMorphs = existing.data.morphWeights;
+        const prevGaze = existing.data.gazeTarget;
         existing.data = objData;
         existing.root.visible = objData.visible;
         existing.root.name = objData.name;
@@ -785,6 +1111,20 @@ export class SceneController {
         } else if (existing.boneOverlay && prevShowSkel !== objData.showSkeleton) {
           existing.boneOverlay.update();
           this.syncEntryIKMarkers(existing);
+        }
+        if (prevGaze !== objData.gazeTarget) {
+          this.syncEntryIKMarkers(existing);
+        }
+        if (
+          prevFace !== objData.facePose ||
+          prevMorphs !== objData.morphWeights ||
+          prevGaze !== objData.gazeTarget
+        ) {
+          this.applyEntryFaceAndMorphs(
+            existing,
+            existing.lastAnimatedFacePose,
+            existing.lastAnimatedMorphWeights,
+          );
         }
         continue;
       }
@@ -869,11 +1209,7 @@ export class SceneController {
         existing.boneOverlay.dispose();
         existing.boneOverlay = null;
       }
-      for (const marker of existing.ikMarkers.values()) {
-        (marker.material as THREE.Material).dispose();
-        marker.removeFromParent();
-      }
-      existing.ikMarkers.clear();
+      this.disposeEntryIKMarkers(existing);
       this.scene.remove(existing.root);
       disposeObjectSubtree(existing.root);
       this.entries.delete(objData.id);
@@ -917,7 +1253,10 @@ export class SceneController {
       rig,
       boneOverlay,
       ikMarkers: new Map(),
+      ikPoleMarkers: new Map(),
       lastAnimatedBonePoses: null,
+      lastAnimatedFacePose: null,
+      lastAnimatedMorphWeights: null,
     };
     this.entries.set(objData.id, entry);
     this.syncEmbeddedClip(entry);
@@ -975,14 +1314,27 @@ export class SceneController {
     transforms: Record<string, TransformData>,
     timeSeconds: number,
     bonePosesByObject?: Record<string, Record<string, BoneTransformData> | null>,
+    facePosesByObject?: Record<string, FacePoseData | null>,
+    morphWeightsByObject?: Record<string, Record<string, number> | null>,
   ): void {
     this.currentTimelineSeconds = timeSeconds;
 
     this.entries.forEach((entry, id) => {
       const next = transforms[id];
-      const isDraggingThisObj = this.isDraggingGizmo && this.selectedId === id && !this.selectedBoneName;
+      const isDraggingThisObj =
+        this.isDraggingGizmo &&
+        this.selectedId === id &&
+        this.activeGizmoTarget.kind === 'object' &&
+        !this.selectedBoneName;
       if (next && !isDraggingThisObj) {
         this.applyTransformToObject(entry.root, next);
+      }
+
+      if (facePosesByObject && id in facePosesByObject) {
+        entry.lastAnimatedFacePose = facePosesByObject[id] ?? null;
+      }
+      if (morphWeightsByObject && id in morphWeightsByObject) {
+        entry.lastAnimatedMorphWeights = morphWeightsByObject[id] ?? null;
       }
 
       if (entry.mixer && entry.activeAction && entry.data.playEmbeddedClip) {
@@ -990,19 +1342,82 @@ export class SceneController {
         const t = clipDuration > 0 ? timeSeconds % clipDuration : 0;
         entry.mixer.setTime(t);
         entry.boneOverlay?.update();
+        this.applyEntryFaceAndMorphs(
+          entry,
+          entry.lastAnimatedFacePose,
+          entry.lastAnimatedMorphWeights,
+        );
       } else if (entry.rig && bonePosesByObject && id in bonePosesByObject) {
         const animatedBones = bonePosesByObject[id] ?? null;
         entry.lastAnimatedBonePoses = animatedBones;
-        const isDraggingThisBone =
-          this.isDraggingGizmo && this.selectedId === id && Boolean(this.selectedBoneName);
-        if (!isDraggingThisBone) {
+        const isDraggingRigHandle =
+          this.isDraggingGizmo &&
+          this.selectedId === id &&
+          (Boolean(this.selectedBoneName) ||
+            this.activeGizmoTarget.kind === 'ikTarget' ||
+            this.activeGizmoTarget.kind === 'ikPole');
+        if (!isDraggingRigHandle) {
           this.composeEntryPose(entry, animatedBones);
         }
-      } else if (entry.boneOverlay && entry.data.showSkeleton) {
-        entry.boneOverlay.update();
+      } else {
+        this.applyEntryFaceAndMorphs(
+          entry,
+          entry.lastAnimatedFacePose,
+          entry.lastAnimatedMorphWeights,
+        );
+        if (entry.boneOverlay && entry.data.showSkeleton) {
+          entry.boneOverlay.update();
+        }
       }
     });
 
+    this.updateSelectionHelper();
+    this.requestRender();
+  }
+
+  public applyFacePoseImmediate(objectId: string, facePose: FacePoseData): void {
+    const entry = this.entries.get(objectId);
+    if (!entry) return;
+    entry.lastAnimatedFacePose = facePose;
+    if (entry.data.kind === 'humanoid') {
+      applyFacePoseToHumanoid(entry.root, facePose);
+    } else if (entry.data.kind === 'gltf' && entry.rig?.info.facialMorphSummary) {
+      applyMappedFaceToGLTF(entry.root, facePose, entry.rig.info.facialMorphSummary);
+    }
+    this.requestRender();
+  }
+
+  public applyMorphWeightsImmediate(
+    objectId: string,
+    morphWeights: Record<string, number>,
+  ): void {
+    const entry = this.entries.get(objectId);
+    if (!entry) return;
+    entry.lastAnimatedMorphWeights = morphWeights;
+    applyMorphWeightsToObject(entry.root, morphWeights);
+    this.requestRender();
+  }
+
+  public setActiveGizmoTarget(objectId: string | null, target: ActiveRigGizmoTarget): void {
+    this.activeGizmoTarget = target;
+    if (this.selectedId && this.selectedId !== objectId) {
+      this.entries.get(this.selectedId)?.boneOverlay?.setHighlight(null);
+    }
+    this.selectedId = objectId;
+    const entry = objectId ? this.entries.get(objectId) : undefined;
+    if (target.kind === 'bone') {
+      this.selectedBoneName = target.boneName;
+      entry?.boneOverlay?.setHighlight(target.boneName);
+    } else {
+      this.selectedBoneName = null;
+      entry?.boneOverlay?.setHighlight(null);
+    }
+    if (entry) {
+      this.syncEntryIKMarkers(entry);
+      this.attachGizmo(entry);
+    } else {
+      this.transformControls.detach();
+    }
     this.updateSelectionHelper();
     this.requestRender();
   }
@@ -1067,6 +1482,7 @@ export class SceneController {
       const prevEntry = this.selectedId ? this.entries.get(this.selectedId) : undefined;
       prevEntry?.boneOverlay?.setHighlight(null);
       this.selectedBoneName = null;
+      this.activeGizmoTarget = { kind: 'object' };
     }
     this.selectedId = objectId;
     const entry = objectId ? this.entries.get(objectId) : undefined;
@@ -1088,12 +1504,16 @@ export class SceneController {
     const entry = objectId ? this.entries.get(objectId) : undefined;
     if (entry && entry.rig && boneName && entry.rig.boneMap.has(boneName)) {
       this.selectedBoneName = boneName;
+      this.activeGizmoTarget = { kind: 'bone', boneName };
       entry.boneOverlay?.setHighlight(boneName);
+      this.syncEntryIKMarkers(entry);
       this.attachGizmo(entry);
     } else {
       this.selectedBoneName = null;
+      this.activeGizmoTarget = { kind: 'object' };
       entry?.boneOverlay?.setHighlight(null);
       if (entry) {
+        this.syncEntryIKMarkers(entry);
         this.attachGizmo(entry);
       } else {
         this.transformControls.detach();
@@ -1133,6 +1553,30 @@ export class SceneController {
     if (this.transformMode === 'select' || !entry.data.visible) {
       this.transformControls.detach();
       return;
+    }
+
+    if (this.activeGizmoTarget.kind === 'gazeTarget' && entry.gazeMarker && entry.gazeMarker.visible) {
+      this.transformControls.setMode('translate');
+      this.transformControls.setSpace('world');
+      this.transformControls.attach(entry.gazeMarker);
+      return;
+    }
+
+    if (
+      this.activeGizmoTarget.kind === 'ikTarget' ||
+      this.activeGizmoTarget.kind === 'ikPole'
+    ) {
+      const chainId = this.activeGizmoTarget.chainId;
+      const marker =
+        this.activeGizmoTarget.kind === 'ikTarget'
+          ? entry.ikMarkers.get(chainId)
+          : entry.ikPoleMarkers.get(chainId);
+      if (marker && marker.visible) {
+        this.transformControls.setMode('translate');
+        this.transformControls.setSpace('local');
+        this.transformControls.attach(marker);
+        return;
+      }
     }
 
     if (this.selectedBoneName && entry.rig) {
@@ -1374,17 +1818,15 @@ export class SceneController {
         entry.boneOverlay.dispose();
         entry.boneOverlay = null;
       }
-      for (const marker of entry.ikMarkers.values()) {
-        (marker.material as THREE.Material).dispose();
-        marker.removeFromParent();
-      }
-      entry.ikMarkers.clear();
+      this.disposeEntryIKMarkers(entry);
       if (entry.mixer) entry.mixer.stopAllAction();
       this.scene.remove(entry.root);
       disposeObjectSubtree(entry.root);
     });
     this.entries.clear();
     this.ikMarkerGeometry.dispose();
+    this.ikPoleGeometry.dispose();
+    this.gazeMarkerGeometry.dispose();
 
     if (this.selectionBox) {
       this.scene.remove(this.selectionBox);

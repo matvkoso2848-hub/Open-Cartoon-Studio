@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import {
   AnimationTrack,
   BoneTransformData,
+  FacePoseData,
   InterpolationMode,
   Keyframe,
   TransformData,
@@ -11,6 +12,13 @@ import {
   cloneTransform,
   roundNum,
 } from '../types/studio';
+import {
+  EYE_KEYS,
+  MOUTH_KEYS,
+  blendFacePoses,
+  cloneFacePose,
+  upgradeFacePose,
+} from './facialRig';
 
 // Reusable scratch math objects so timeline evaluation produces zero GC pressure per frame.
 const _eulerA = new THREE.Euler(0, 0, 0, 'XYZ');
@@ -278,7 +286,8 @@ export function upsertKeyframe(
     ...(nextBonePoses && Object.keys(nextBonePoses).length > 0
       ? { bonePoses: nextBonePoses }
       : {}),
-    ...(prevAtFrame?.morphWeights ? { morphWeights: prevAtFrame.morphWeights } : {}),
+    ...(prevAtFrame?.facePose ? { facePose: cloneFacePose(prevAtFrame.facePose) } : {}),
+    ...(prevAtFrame?.morphWeights ? { morphWeights: { ...prevAtFrame.morphWeights } } : {}),
   };
 
   const filtered = existing.keyframes.filter((k) => k.frame !== targetFrame);
@@ -333,7 +342,8 @@ export function upsertBoneKeyframe(
     transform: nextTransform,
     interpolation: prevAtFrame?.interpolation ?? interpolation,
     bonePoses: mergedBonePoses,
-    ...(prevAtFrame?.morphWeights ? { morphWeights: prevAtFrame.morphWeights } : {}),
+    ...(prevAtFrame?.facePose ? { facePose: cloneFacePose(prevAtFrame.facePose) } : {}),
+    ...(prevAtFrame?.morphWeights ? { morphWeights: { ...prevAtFrame.morphWeights } } : {}),
   };
 
   const filtered = existing.keyframes.filter((k) => k.frame !== targetFrame);
@@ -393,7 +403,8 @@ export function removeBoneKeyframe(
       transform: k.transform,
       interpolation: k.interpolation,
       ...(remainingKeys.length > 0 ? { bonePoses: poses } : {}),
-      ...(k.morphWeights ? { morphWeights: k.morphWeights } : {}),
+      ...(k.facePose ? { facePose: cloneFacePose(k.facePose) } : {}),
+      ...(k.morphWeights ? { morphWeights: { ...k.morphWeights } } : {}),
     };
   });
 
@@ -530,3 +541,423 @@ export function getAllBoneKeyframeFrames(
   }
   return frames;
 }
+
+/**
+ * Evaluates procedural facial pose across keyframes containing `facePose`.
+ */
+export function evaluateFacePoseAtFrame(
+  track: AnimationTrack | undefined,
+  frame: number,
+): FacePoseData | null {
+  if (!track || track.keyframes.length === 0) return null;
+
+  let prevIdx = -1;
+  let nextIdx = -1;
+  let firstIdx = -1;
+  let lastIdx = -1;
+
+  for (let i = 0; i < track.keyframes.length; i++) {
+    const kf = track.keyframes[i];
+    if (!kf.facePose) continue;
+    if (firstIdx === -1) firstIdx = i;
+    lastIdx = i;
+    if (kf.frame <= frame) prevIdx = i;
+    if (kf.frame >= frame && nextIdx === -1) nextIdx = i;
+  }
+
+  if (firstIdx === -1) return null;
+  if (prevIdx === -1) return cloneFacePose(track.keyframes[firstIdx].facePose!);
+  if (nextIdx === -1) return cloneFacePose(track.keyframes[lastIdx].facePose!);
+  if (prevIdx === nextIdx) return cloneFacePose(track.keyframes[prevIdx].facePose!);
+
+  const k0 = track.keyframes[prevIdx];
+  const k1 = track.keyframes[nextIdx];
+  const span = k1.frame - k0.frame;
+  if (span <= 0) return cloneFacePose(k1.facePose!);
+  const alpha = easeAlpha((frame - k0.frame) / span, k0.interpolation);
+  return blendFacePoses(k0.facePose!, k1.facePose!, alpha);
+}
+
+/**
+ * Evaluates GLTF / procedural morph target weights across keyframes containing `morphWeights`.
+ */
+export function evaluateMorphWeightsAtFrame(
+  track: AnimationTrack | undefined,
+  frame: number,
+): Record<string, number> | null {
+  if (!track || track.keyframes.length === 0) return null;
+
+  const morphNames = new Set<string>();
+  for (const kf of track.keyframes) {
+    if (kf.morphWeights) {
+      for (const name of Object.keys(kf.morphWeights)) morphNames.add(name);
+    }
+  }
+  if (morphNames.size === 0) return null;
+
+  const result: Record<string, number> = {};
+  for (const name of morphNames) {
+    let prev = -1;
+    let next = -1;
+    let first = -1;
+    let last = -1;
+    for (let i = 0; i < track.keyframes.length; i++) {
+      const mw = track.keyframes[i].morphWeights;
+      if (!mw || !(name in mw)) continue;
+      if (first === -1) first = i;
+      last = i;
+      if (track.keyframes[i].frame <= frame) prev = i;
+      if (track.keyframes[i].frame >= frame && next === -1) next = i;
+    }
+    if (first === -1) continue;
+    if (prev === -1) result[name] = track.keyframes[first].morphWeights![name];
+    else if (next === -1) result[name] = track.keyframes[last].morphWeights![name];
+    else if (prev === next) result[name] = track.keyframes[prev].morphWeights![name];
+    else {
+      const k0 = track.keyframes[prev];
+      const k1 = track.keyframes[next];
+      const span = Math.max(1e-5, k1.frame - k0.frame);
+      const alpha = easeAlpha((frame - k0.frame) / span, k0.interpolation);
+      const a = k0.morphWeights![name];
+      const b = k1.morphWeights![name];
+      result[name] = roundNum(a + (b - a) * alpha, 4);
+    }
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
+export function upsertFaceKeyframe(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string,
+  frame: number,
+  facePose: FacePoseData,
+  fallbackObjectTransform: TransformData,
+  interpolation: InterpolationMode,
+  expressionName?: string,
+): Record<string, AnimationTrack> {
+  const targetFrame = Math.max(0, Math.round(frame));
+  const existing = tracks[objectId] ?? {
+    objectId,
+    channel: 'morph' as const,
+    keyframes: [],
+  };
+
+  const prevAtFrame = existing.keyframes.find((k) => k.frame === targetFrame);
+  const nextTransform = prevAtFrame
+    ? cloneTransform(prevAtFrame.transform)
+    : cloneTransform(evaluateTrackAtFrame(existing, targetFrame) ?? fallbackObjectTransform);
+
+  const prevBones = prevAtFrame ? cloneBonePoses(readKeyframeBonePoses(prevAtFrame)) : undefined;
+
+  const nextKey: Keyframe = {
+    frame: targetFrame,
+    transform: nextTransform,
+    interpolation: prevAtFrame?.interpolation ?? interpolation,
+    ...(prevBones && Object.keys(prevBones).length > 0 ? { bonePoses: prevBones } : {}),
+    facePose: cloneFacePose(facePose),
+    ...(prevAtFrame?.eyePose ? { eyePose: { ...prevAtFrame.eyePose } } : {}),
+    ...(prevAtFrame?.mouthPose ? { mouthPose: { ...prevAtFrame.mouthPose } } : {}),
+    ...(expressionName
+      ? { expressionName }
+      : prevAtFrame?.expressionName
+        ? { expressionName: prevAtFrame.expressionName }
+        : {}),
+    ...(prevAtFrame?.morphWeights ? { morphWeights: { ...prevAtFrame.morphWeights } } : {}),
+  };
+
+  const filtered = existing.keyframes.filter((k) => k.frame !== targetFrame);
+  filtered.push(nextKey);
+
+  return {
+    ...tracks,
+    [objectId]: {
+      ...existing,
+      keyframes: sortKeyframes(filtered),
+    },
+  };
+}
+
+export function removeFaceKeyframe(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string,
+  frame: number,
+): Record<string, AnimationTrack> {
+  const existing = tracks[objectId];
+  if (!existing) return tracks;
+
+  const targetFrame = Math.round(frame);
+  const nextKeys = existing.keyframes.map((k) => {
+    if (k.frame !== targetFrame || !k.facePose) return k;
+    const { facePose: _removed, expressionName: _expr, ...rest } = k;
+    return rest;
+  });
+
+  return {
+    ...tracks,
+    [objectId]: {
+      ...existing,
+      keyframes: nextKeys,
+    },
+  };
+}
+
+export function hasFaceKeyframeAtFrame(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string | null,
+  frame: number,
+): boolean {
+  if (!objectId) return false;
+  const track = tracks[objectId];
+  if (!track) return false;
+  const target = Math.round(frame);
+  return track.keyframes.some((k) => k.frame === target && Boolean(k.facePose));
+}
+
+export function getFaceKeyframeFrames(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string | null,
+): number[] {
+  if (!objectId) return [];
+  const track = tracks[objectId];
+  if (!track) return [];
+  return track.keyframes.filter((k) => Boolean(k.facePose)).map((k) => k.frame);
+}
+
+function evaluatePartialFaceChannel(
+  track: AnimationTrack | undefined,
+  frame: number,
+  field: 'eyePose' | 'mouthPose',
+  keys: Array<keyof FacePoseData>,
+): Partial<FacePoseData> | null {
+  if (!track || track.keyframes.length === 0) return null;
+  let prevIdx = -1;
+  let nextIdx = -1;
+  let firstIdx = -1;
+  let lastIdx = -1;
+
+  for (let i = 0; i < track.keyframes.length; i++) {
+    const sub = track.keyframes[i][field];
+    if (!sub) continue;
+    if (firstIdx === -1) firstIdx = i;
+    lastIdx = i;
+    if (track.keyframes[i].frame <= frame) prevIdx = i;
+    if (track.keyframes[i].frame >= frame && nextIdx === -1) nextIdx = i;
+  }
+
+  if (firstIdx === -1) return null;
+  if (prevIdx === -1) return { ...track.keyframes[firstIdx][field]! };
+  if (nextIdx === -1) return { ...track.keyframes[lastIdx][field]! };
+  if (prevIdx === nextIdx) return { ...track.keyframes[prevIdx][field]! };
+
+  const k0 = track.keyframes[prevIdx];
+  const k1 = track.keyframes[nextIdx];
+  const span = k1.frame - k0.frame;
+  if (span <= 0) return { ...k1[field]! };
+  const alpha = easeAlpha((frame - k0.frame) / span, k0.interpolation);
+  const p0 = k0[field]!;
+  const p1 = k1[field]!;
+  const out: Partial<FacePoseData> = {};
+  for (const k of keys) {
+    const v0 = p0[k];
+    const v1 = p1[k];
+    if (v0 !== undefined && v1 !== undefined) {
+      out[k] = roundNum(v0 + (v1 - v0) * alpha, 4);
+    } else if (v0 !== undefined) {
+      out[k] = v0;
+    } else if (v1 !== undefined) {
+      out[k] = v1;
+    }
+  }
+  return out;
+}
+
+export function evaluateEyePoseAtFrame(
+  track: AnimationTrack | undefined,
+  frame: number,
+): Partial<FacePoseData> | null {
+  return evaluatePartialFaceChannel(track, frame, 'eyePose', EYE_KEYS);
+}
+
+export function evaluateMouthPoseAtFrame(
+  track: AnimationTrack | undefined,
+  frame: number,
+): Partial<FacePoseData> | null {
+  return evaluatePartialFaceChannel(track, frame, 'mouthPose', MOUTH_KEYS);
+}
+
+/**
+ * Evaluates full facial pose by layering `facePose` (expressions), then independent
+ * `eyePose` keyframes, then independent `mouthPose` keyframes cleanly.
+ */
+export function evaluateCombinedFaceAtFrame(
+  track: AnimationTrack | undefined,
+  frame: number,
+  fallbackFace: FacePoseData | null | undefined,
+): FacePoseData | null {
+  const baseFace = evaluateFacePoseAtFrame(track, frame) ?? fallbackFace ?? null;
+  const eyeSub = evaluateEyePoseAtFrame(track, frame);
+  const mouthSub = evaluateMouthPoseAtFrame(track, frame);
+  if (!baseFace && !eyeSub && !mouthSub) return null;
+  const merged = upgradeFacePose(baseFace ?? undefined);
+  if (eyeSub) Object.assign(merged, eyeSub);
+  if (mouthSub) Object.assign(merged, mouthSub);
+  return merged;
+}
+
+function upsertPartialFaceKeyframe(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string,
+  frame: number,
+  field: 'eyePose' | 'mouthPose',
+  keys: Array<keyof FacePoseData>,
+  sourceFace: FacePoseData,
+  fallbackObjectTransform: TransformData,
+  interpolation: InterpolationMode,
+): Record<string, AnimationTrack> {
+  const targetFrame = Math.max(0, Math.round(frame));
+  const existing = tracks[objectId] ?? {
+    objectId,
+    channel: 'morph' as const,
+    keyframes: [],
+  };
+  const prevAtFrame = existing.keyframes.find((k) => k.frame === targetFrame);
+  const nextTransform = prevAtFrame
+    ? cloneTransform(prevAtFrame.transform)
+    : cloneTransform(evaluateTrackAtFrame(existing, targetFrame) ?? fallbackObjectTransform);
+  const prevBones = prevAtFrame ? cloneBonePoses(readKeyframeBonePoses(prevAtFrame)) : undefined;
+  const upgraded = upgradeFacePose(sourceFace);
+  const partial: Partial<FacePoseData> = {};
+  for (const k of keys) {
+    partial[k] = upgraded[k];
+  }
+
+  const nextKey: Keyframe = {
+    frame: targetFrame,
+    transform: nextTransform,
+    interpolation: prevAtFrame?.interpolation ?? interpolation,
+    ...(prevBones && Object.keys(prevBones).length > 0 ? { bonePoses: prevBones } : {}),
+    ...(prevAtFrame?.facePose ? { facePose: cloneFacePose(prevAtFrame.facePose) } : {}),
+    ...(prevAtFrame?.eyePose ? { eyePose: { ...prevAtFrame.eyePose } } : {}),
+    ...(prevAtFrame?.mouthPose ? { mouthPose: { ...prevAtFrame.mouthPose } } : {}),
+    ...(prevAtFrame?.expressionName ? { expressionName: prevAtFrame.expressionName } : {}),
+    ...(prevAtFrame?.morphWeights ? { morphWeights: { ...prevAtFrame.morphWeights } } : {}),
+    [field]: partial,
+  };
+
+  const filtered = existing.keyframes.filter((k) => k.frame !== targetFrame);
+  filtered.push(nextKey);
+  return {
+    ...tracks,
+    [objectId]: {
+      ...existing,
+      keyframes: sortKeyframes(filtered),
+    },
+  };
+}
+
+export function upsertEyeKeyframe(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string,
+  frame: number,
+  facePose: FacePoseData,
+  fallbackObjectTransform: TransformData,
+  interpolation: InterpolationMode,
+): Record<string, AnimationTrack> {
+  return upsertPartialFaceKeyframe(
+    tracks,
+    objectId,
+    frame,
+    'eyePose',
+    EYE_KEYS,
+    facePose,
+    fallbackObjectTransform,
+    interpolation,
+  );
+}
+
+export function upsertMouthKeyframe(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string,
+  frame: number,
+  facePose: FacePoseData,
+  fallbackObjectTransform: TransformData,
+  interpolation: InterpolationMode,
+): Record<string, AnimationTrack> {
+  return upsertPartialFaceKeyframe(
+    tracks,
+    objectId,
+    frame,
+    'mouthPose',
+    MOUTH_KEYS,
+    facePose,
+    fallbackObjectTransform,
+    interpolation,
+  );
+}
+
+export function getEyeKeyframeFrames(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string | null,
+): number[] {
+  if (!objectId) return [];
+  const track = tracks[objectId];
+  if (!track) return [];
+  return track.keyframes.filter((k) => Boolean(k.eyePose)).map((k) => k.frame);
+}
+
+export function getMouthKeyframeFrames(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string | null,
+): number[] {
+  if (!objectId) return [];
+  const track = tracks[objectId];
+  if (!track) return [];
+  return track.keyframes.filter((k) => Boolean(k.mouthPose)).map((k) => k.frame);
+}
+
+export function upsertMorphKeyframe(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string,
+  frame: number,
+  morphWeights: Record<string, number>,
+  fallbackObjectTransform: TransformData,
+  interpolation: InterpolationMode,
+): Record<string, AnimationTrack> {
+  const targetFrame = Math.max(0, Math.round(frame));
+  const existing = tracks[objectId] ?? {
+    objectId,
+    channel: 'morph' as const,
+    keyframes: [],
+  };
+
+  const prevAtFrame = existing.keyframes.find((k) => k.frame === targetFrame);
+  const nextTransform = prevAtFrame
+    ? cloneTransform(prevAtFrame.transform)
+    : cloneTransform(evaluateTrackAtFrame(existing, targetFrame) ?? fallbackObjectTransform);
+
+  const prevBones = prevAtFrame ? cloneBonePoses(readKeyframeBonePoses(prevAtFrame)) : undefined;
+
+  const nextKey: Keyframe = {
+    frame: targetFrame,
+    transform: nextTransform,
+    interpolation: prevAtFrame?.interpolation ?? interpolation,
+    ...(prevBones && Object.keys(prevBones).length > 0 ? { bonePoses: prevBones } : {}),
+    ...(prevAtFrame?.facePose ? { facePose: cloneFacePose(prevAtFrame.facePose) } : {}),
+    ...(prevAtFrame?.eyePose ? { eyePose: { ...prevAtFrame.eyePose } } : {}),
+    ...(prevAtFrame?.mouthPose ? { mouthPose: { ...prevAtFrame.mouthPose } } : {}),
+    ...(prevAtFrame?.expressionName ? { expressionName: prevAtFrame.expressionName } : {}),
+    morphWeights: { ...(prevAtFrame?.morphWeights ?? {}), ...morphWeights },
+  };
+
+  const filtered = existing.keyframes.filter((k) => k.frame !== targetFrame);
+  filtered.push(nextKey);
+
+  return {
+    ...tracks,
+    [objectId]: {
+      ...existing,
+      keyframes: sortKeyframes(filtered),
+    },
+  };
+}
+
