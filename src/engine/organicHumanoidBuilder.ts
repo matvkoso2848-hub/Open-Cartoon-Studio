@@ -68,6 +68,89 @@ function normalizeFourWeights(
   return { indices, weights };
 }
 
+/**
+ * Topological Laplacian smoothing of skin weights across shared mesh edges.
+ * Smooths transitions at attached anatomical creases (armpits, crotch, elbows, knees,
+ * knuckle webbing) while NEVER bleeding weights across disconnected air gaps.
+ */
+function smoothMeshSkinWeights(
+  geo: THREE.BufferGeometry,
+  skinIndices: Uint16Array,
+  skinWeights: Float32Array,
+  iterations: number,
+  blend = 0.5,
+): void {
+  const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+  const idx = geo.getIndex();
+  if (!idx || iterations <= 0) return;
+
+  const vCount = pos.count;
+  const adj: number[][] = Array.from({ length: vCount }, () => []);
+  for (let i = 0; i < idx.count; i += 3) {
+    const a = idx.getX(i);
+    const b = idx.getX(i + 1);
+    const c = idx.getX(i + 2);
+    adj[a].push(b, c);
+    adj[b].push(a, c);
+    adj[c].push(a, b);
+  }
+  const uniqueAdj: number[][] = adj.map((list) => Array.from(new Set(list)));
+
+  let curIdx = new Uint16Array(skinIndices);
+  let curW = new Float32Array(skinWeights);
+  let nextIdx = new Uint16Array(vCount * 4);
+  let nextW = new Float32Array(vCount * 4);
+
+  for (let it = 0; it < iterations; it++) {
+    for (let v = 0; v < vCount; v++) {
+      const nbrs = uniqueAdj[v];
+      const v4 = v * 4;
+      if (nbrs.length === 0) {
+        for (let k = 0; k < 4; k++) {
+          nextIdx[v4 + k] = curIdx[v4 + k];
+          nextW[v4 + k] = curW[v4 + k];
+        }
+        continue;
+      }
+
+      const accum = new Map<number, number>();
+      const selfShare = 1 - blend;
+      const nbrShare = blend / nbrs.length;
+
+      for (let k = 0; k < 4; k++) {
+        const w = curW[v4 + k];
+        if (w <= 1e-6) continue;
+        const b = curIdx[v4 + k];
+        accum.set(b, (accum.get(b) ?? 0) + w * selfShare);
+      }
+      for (let n = 0; n < nbrs.length; n++) {
+        const n4 = nbrs[n] * 4;
+        for (let k = 0; k < 4; k++) {
+          const w = curW[n4 + k];
+          if (w <= 1e-6) continue;
+          const b = curIdx[n4 + k];
+          accum.set(b, (accum.get(b) ?? 0) + w * nbrShare);
+        }
+      }
+
+      const entries: Array<{ index: number; weight: number }> = [];
+      for (const [index, weight] of accum.entries()) {
+        entries.push({ index, weight });
+      }
+      const nw = normalizeFourWeights(entries);
+      for (let k = 0; k < 4; k++) {
+        nextIdx[v4 + k] = nw.indices[k];
+        nextW[v4 + k] = nw.weights[k];
+      }
+    }
+    const ti = curIdx; curIdx = nextIdx; nextIdx = ti;
+    const tw = curW; curW = nextW; nextW = tw;
+  }
+
+  skinIndices.set(curIdx);
+  skinWeights.set(curW);
+}
+
 function getWorldPos(bone: THREE.Bone): THREE.Vector3 {
   const v = new THREE.Vector3();
   bone.getWorldPosition(v);
@@ -184,9 +267,10 @@ export function createUnifiedBodyOrganicMesh(
   // Shoulder anchor Y for graceful downward trapezius & clavicle sweep
   const shSpanX = Math.abs(armPts[0].pUp.x);
 
-  // Full anatomical volumetric SDF in character-root local space (V0.7 refined cartoon sculpture)
-  const bodySDF = (x: number, y: number, z: number): number => {
-    // --- TORSO CORE (Smooth Pelvis/Glutes -> Natural Waist -> Appealing Ribcage/Chest -> Soft Back -> Sloped Traps) ---
+  // Factor torso, individual arm, and individual leg SDFs so BOTH material assignment
+  // AND skin weighting share EXACT anatomical surface ownership (ZERO bat-wing spikes,
+  // ZERO detached wrists, ZERO orange leakage, ZERO cross-side weight bleed!).
+  const torsoSDF = (x: number, y: number, z: number): number => {
     // Rounded pelvis bowl with smooth thigh-into-hip flow (no sharp saddlebag shelves!)
     let d = sdEllipsoid(x, y, z, 0, pHips.y - 0.02, -0.008, pelvisRx, 0.158 * torsoH, pelvisRz);
     const hipSideL = sdEllipsoid(x, y, z, -0.118 * hiW, pHips.y - 0.06, -0.002, 0.08 * hiW, 0.125 * torsoH, 0.106 * hiW);
@@ -295,121 +379,126 @@ export function createUnifiedBodyOrganicMesh(
     );
     d = smin(d, dNeck, 0.072);
 
-    // --- SOFT ROUNDED SHOULDERS, BICEPS/TRICEPS, ELBOWS, FOREARMS & TAPERED WRISTS ---
+    return d;
+  };
+
+  const evalArmSDF = (a: (typeof armPts)[number], x: number, y: number, z: number): number => {
+    // Soft rounded deltoid cap sloping naturally into upper arm (no square shoulder pads!)
+    const dDeltoid = sdEllipsoid(
+      x, y, z,
+      a.pUp.x, a.pUp.y - 0.008, a.pUp.z,
+      0.086 * thick * (0.9 + 0.1 * shW),
+      0.098 * thick,
+      0.086 * thick,
+    );
+
+    // Upper arm core with soft bicep/tricep taper
+    const dUpperArm = sdTaperedCapsule(
+      x, y, z,
+      a.pUp.x, a.pUp.y, a.pUp.z,
+      a.pEl.x, a.pEl.y, a.pEl.z,
+      0.082 * thick, 0.058 * thick,
+    );
+    const midUA = {
+      x: (a.pUp.x + a.pEl.x) * 0.5,
+      y: (a.pUp.y + a.pEl.y) * 0.5 + 0.014,
+      z: (a.pUp.z + a.pEl.z) * 0.5,
+    };
+    const dBicep = sdEllipsoid(x, y, z, midUA.x, midUA.y, midUA.z + 0.016 * thick, 0.062 * thick, 0.095 * p.armLength, 0.066 * thick);
+    const dTricep = sdEllipsoid(x, y, z, midUA.x, midUA.y + 0.012, midUA.z - 0.014 * thick, 0.06 * thick, 0.09 * p.armLength, 0.062 * thick);
+    const armTop = smin(dDeltoid, smin(dUpperArm, smin(dBicep, dTricep, 0.052), 0.056), 0.062);
+
+    // Soft laterally tapered elbow
+    const dElbow = sdEllipsoid(x, y, z, a.pEl.x, a.pEl.y, a.pEl.z - 0.006, 0.054 * thick, 0.06 * thick, 0.06 * thick);
+
+    // Forearm tapering smoothly from upper belly down into sleek wrist matching hand stem!
+    const dForearm = sdEllipticalSegment(
+      x, y, z,
+      a.pEl.x, a.pEl.y, a.pEl.z,
+      a.pHa.x, a.pHa.y + 0.004, a.pHa.z,
+      0.06 * thick, 0.064 * thick,
+      0.03 * thick * (0.74 + 0.26 * haS),
+      0.042 * thick * (0.74 + 0.26 * haS),
+    );
+    const foreBelly = {
+      x: a.pEl.x + (a.pHa.x - a.pEl.x) * 0.28,
+      y: a.pEl.y + (a.pHa.y - a.pEl.y) * 0.28,
+      z: a.pEl.z + (a.pHa.z - a.pEl.z) * 0.28 + 0.008,
+    };
+    const dForeBelly = sdEllipsoid(
+      x, y, z,
+      foreBelly.x, foreBelly.y, foreBelly.z,
+      0.059 * thick, 0.088 * p.armLength, 0.064 * thick,
+    );
+
+    let dArm = smin(armTop, dElbow, 0.048);
+    dArm = smin(dArm, smin(dForearm, dForeBelly, 0.052), 0.05);
+
+    return dArm;
+  };
+
+  const evalLegSDF = (l: (typeof legPts)[number], x: number, y: number, z: number): number => {
+    const dThigh = sdTaperedCapsule(
+      x, y, z,
+      l.pHip.x, l.pHip.y + 0.028, l.pHip.z,
+      l.pKn.x, l.pKn.y, l.pKn.z,
+      0.122 * thick * (0.76 + 0.24 * hiW),
+      0.08 * thick,
+    );
+    // Soft anterior quadriceps curve & gentle rear hamstring fullness
+    const quadY = l.pHip.y + (l.pKn.y - l.pHip.y) * 0.44;
+    const hamY = l.pHip.y + (l.pKn.y - l.pHip.y) * 0.36;
+    const dQuad = sdEllipsoid(
+      x, y, z,
+      l.pHip.x + l.side * 0.006, quadY, l.pHip.z + 0.02 * thick,
+      0.098 * thick, 0.155 * p.legLength, 0.104 * thick,
+    );
+    const dHam = sdEllipsoid(
+      x, y, z,
+      l.pHip.x, hamY, l.pHip.z - 0.018 * thick,
+      0.092 * thick, 0.145 * p.legLength, 0.092 * thick,
+    );
+
+    // Clean rounded knee flowing naturally into shin & calf (ZERO rear button-hole dimple!)
+    const dKnee = sdEllipsoid(x, y, z, l.pKn.x, l.pKn.y + 0.006, l.pKn.z + 0.008, 0.074 * thick, 0.076 * thick, 0.076 * thick);
+    const dShin = sdEllipticalSegment(
+      x, y, z,
+      l.pKn.x, l.pKn.y, l.pKn.z,
+      l.pFt.x, l.pFt.y + 0.008, l.pFt.z,
+      0.078 * thick, 0.082 * thick,
+      0.048 * ftS * (0.78 + 0.22 * thick),
+      0.056 * ftS * (0.78 + 0.22 * thick),
+    );
+    // High-set sleek teardrop calf tapering gracefully into Achilles & ankle
+    const calfY = l.pKn.y + (l.pFt.y - l.pKn.y) * 0.28;
+    const dCalf = sdEllipsoid(
+      x, y, z,
+      l.pKn.x, calfY, l.pKn.z - 0.02 * thick,
+      0.076 * thick, 0.118 * p.legLength, 0.08 * thick,
+    );
+
+    let dLeg = smin(smin(dThigh, dQuad, 0.058), dHam, 0.058);
+    dLeg = smin(dLeg, dKnee, 0.046);
+    dLeg = smin(dLeg, smin(dShin, dCalf, 0.056), 0.052);
+
+    return dLeg;
+  };
+
+  // Full combined anatomical SDF for Surface Nets extraction
+  const bodySDF = (x: number, y: number, z: number): number => {
+    let d = torsoSDF(x, y, z);
     for (const a of armPts) {
       if ((a.side < 0 && x > 0.05) || (a.side > 0 && x < -0.05)) continue;
-
-      // Soft rounded deltoid cap sloping naturally into upper arm (no square shoulder pads!)
-      const dDeltoid = sdEllipsoid(
-        x, y, z,
-        a.pUp.x, a.pUp.y - 0.008, a.pUp.z,
-        0.086 * thick * (0.9 + 0.1 * shW),
-        0.098 * thick,
-        0.086 * thick,
-      );
-      d = smin(d, dDeltoid, 0.092);
-
-      // Upper arm core with soft bicep/tricep taper
-      const dUpperArm = sdTaperedCapsule(
-        x, y, z,
-        a.pUp.x, a.pUp.y, a.pUp.z,
-        a.pEl.x, a.pEl.y, a.pEl.z,
-        0.082 * thick, 0.058 * thick,
-      );
-      const midUA = {
-        x: (a.pUp.x + a.pEl.x) * 0.5,
-        y: (a.pUp.y + a.pEl.y) * 0.5 + 0.014,
-        z: (a.pUp.z + a.pEl.z) * 0.5,
-      };
-      const dBicep = sdEllipsoid(x, y, z, midUA.x, midUA.y, midUA.z + 0.016 * thick, 0.062 * thick, 0.095 * p.armLength, 0.066 * thick);
-      const dTricep = sdEllipsoid(x, y, z, midUA.x, midUA.y + 0.012, midUA.z - 0.014 * thick, 0.06 * thick, 0.09 * p.armLength, 0.062 * thick);
-      const armTop = smin(dUpperArm, smin(dBicep, dTricep, 0.052), 0.056);
-
-      // Soft laterally tapered elbow
-      const dElbow = sdEllipsoid(x, y, z, a.pEl.x, a.pEl.y, a.pEl.z - 0.006, 0.054 * thick, 0.06 * thick, 0.06 * thick);
-
-      // Forearm tapering smoothly from upper belly down into sleek wrist matching hand stem!
-      const dForearm = sdEllipticalSegment(
-        x, y, z,
-        a.pEl.x, a.pEl.y, a.pEl.z,
-        a.pHa.x, a.pHa.y + 0.004, a.pHa.z,
-        0.06 * thick, 0.064 * thick,
-        0.03 * thick * (0.74 + 0.26 * haS),
-        0.042 * thick * (0.74 + 0.26 * haS),
-      );
-      const foreBelly = {
-        x: a.pEl.x + (a.pHa.x - a.pEl.x) * 0.28,
-        y: a.pEl.y + (a.pHa.y - a.pEl.y) * 0.28,
-        z: a.pEl.z + (a.pHa.z - a.pEl.z) * 0.28 + 0.008,
-      };
-      const dForeBelly = sdEllipsoid(
-        x, y, z,
-        foreBelly.x, foreBelly.y, foreBelly.z,
-        0.059 * thick, 0.088 * p.armLength, 0.064 * thick,
-      );
-
-      let dArm = smin(armTop, dElbow, 0.048);
-      dArm = smin(dArm, smin(dForearm, dForeBelly, 0.052), 0.05);
-
-      // Whisper-subtle sleeve cuff lip (no flat mushroom overhang over the wrist!)
-      const wristDist = Math.hypot(x - a.pHa.x, y - a.pHa.y, z - a.pHa.z);
-      if (wristDist < 0.092 && wristDist > 0.046) {
-        dArm -= smoothstep(0.02, 0.005, Math.abs(wristDist - 0.072)) * 0.005;
-      }
-
-      d = smin(d, dArm, 0.068);
+      // Smoothly blend deltoid/shoulder into torso, but ramp smin radius down to crisp separation
+      // below the armpit so hanging arms NEVER fuse to the ribcage, waist, or hips!
+      const shoulderBlend = smoothstep(a.pUp.y - 0.135, a.pUp.y + 0.015, y);
+      const kArm = 0.004 + 0.054 * shoulderBlend;
+      d = smin(d, evalArmSDF(a, x, y, z), kArm);
     }
-
-    // --- THIGHS, KNEES, SLEEK CALVES & ANKLES ---
     for (const l of legPts) {
       if ((l.side < 0 && x > 0.04) || (l.side > 0 && x < -0.04)) continue;
-
-      const dThigh = sdTaperedCapsule(
-        x, y, z,
-        l.pHip.x, l.pHip.y + 0.028, l.pHip.z,
-        l.pKn.x, l.pKn.y, l.pKn.z,
-        0.122 * thick * (0.76 + 0.24 * hiW),
-        0.08 * thick,
-      );
-      // Soft anterior quadriceps curve & gentle rear hamstring fullness
-      const quadY = l.pHip.y + (l.pKn.y - l.pHip.y) * 0.44;
-      const hamY = l.pHip.y + (l.pKn.y - l.pHip.y) * 0.36;
-      const dQuad = sdEllipsoid(
-        x, y, z,
-        l.pHip.x + l.side * 0.006, quadY, l.pHip.z + 0.02 * thick,
-        0.098 * thick, 0.155 * p.legLength, 0.104 * thick,
-      );
-      const dHam = sdEllipsoid(
-        x, y, z,
-        l.pHip.x, hamY, l.pHip.z - 0.018 * thick,
-        0.092 * thick, 0.145 * p.legLength, 0.092 * thick,
-      );
-
-      // Clean rounded knee flowing naturally into shin & calf (ZERO rear button-hole dimple!)
-      const dKnee = sdEllipsoid(x, y, z, l.pKn.x, l.pKn.y + 0.006, l.pKn.z + 0.008, 0.074 * thick, 0.076 * thick, 0.076 * thick);
-      const dShin = sdEllipticalSegment(
-        x, y, z,
-        l.pKn.x, l.pKn.y, l.pKn.z,
-        l.pFt.x, l.pFt.y + 0.008, l.pFt.z,
-        0.078 * thick, 0.082 * thick,
-        0.048 * ftS * (0.78 + 0.22 * thick),
-        0.056 * ftS * (0.78 + 0.22 * thick),
-      );
-      // High-set sleek teardrop calf tapering gracefully into Achilles & ankle
-      const calfY = l.pKn.y + (l.pFt.y - l.pKn.y) * 0.28;
-      const dCalf = sdEllipsoid(
-        x, y, z,
-        l.pKn.x, calfY, l.pKn.z - 0.02 * thick,
-        0.076 * thick, 0.118 * p.legLength, 0.08 * thick,
-      );
-
-      let dLeg = smin(smin(dThigh, dQuad, 0.058), dHam, 0.058);
-      dLeg = smin(dLeg, dKnee, 0.046);
-      dLeg = smin(dLeg, smin(dShin, dCalf, 0.056), 0.052);
-
-      d = smin(d, dLeg, 0.068);
+      d = smin(d, evalLegSDF(l, x, y, z), 0.068);
     }
-
     return d;
   };
 
@@ -419,48 +508,42 @@ export function createUnifiedBodyOrganicMesh(
   const maxNeckY = pHead.y + 0.23 * hdS + neckR;
   const maxHalfZ = Math.max(chestRz, pelvisRz, 0.22 * thick) + 0.22;
 
-  // Helper: analytical arm vs torso/leg ownership (ELIMINATES ALL orange patches leaking onto trousers!)
-  const isArmSleevePoint = (cx: number, cy: number, cz: number): { isArm: boolean; distToHand: number } => {
-    let minArmDist = Infinity;
-    let distToHand = Infinity;
-    for (const a of armPts) {
-      if ((a.side < 0 && cx > 0.02) || (a.side > 0 && cx < -0.02)) continue;
-      const dUp = distToSegment(cx, cy, cz, a.pUp.x, a.pUp.y, a.pUp.z, a.pEl.x, a.pEl.y, a.pEl.z).dist;
-      const dLo = distToSegment(cx, cy, cz, a.pEl.x, a.pEl.y, a.pEl.z, a.pHa.x, a.pHa.y, a.pHa.z).dist;
-      const dA = Math.min(dUp, dLo);
-      if (dA < minArmDist) {
-        minArmDist = dA;
-        distToHand = Math.hypot(cx - a.pHa.x, cy - a.pHa.y, cz - a.pHa.z);
-      }
-    }
-
-    // Distance to closest lower leg / pelvis cylinder center
-    let minLegDist = Infinity;
-    for (const l of legPts) {
-      const dU = distToSegment(cx, cy, cz, l.pHip.x, l.pHip.y, l.pHip.z, l.pKn.x, l.pKn.y, l.pKn.z).dist;
-      const dL = distToSegment(cx, cy, cz, l.pKn.x, l.pKn.y, l.pKn.z, l.pFt.x, l.pFt.y, l.pFt.z).dist;
-      minLegDist = Math.min(minLegDist, dU, dL);
-    }
-    const dPelvis = Math.hypot(cx / Math.max(0.08, pelvisRx + 0.03), (cy - (pHips.y - 0.015)) / 0.19, cz / Math.max(0.08, pelvisRz + 0.03)) - 1;
-    const isBelowChest = cy < pChest.y + 0.04 * torsoH;
-    const isArm =
-      minArmDist < 0.118 * thick &&
-      (!isBelowChest || (minArmDist < minLegDist - 0.035 && dPelvis > 0.22));
-    return { isArm, distToHand };
+  // EXACT SDF-surface arm ownership: compares true distance to each arm SDF vs torso & leg SDFs.
+  // Guarantees ZERO orange patches on trousers and ZERO forearm skinning bleed onto pelvis/hips!
+  const classifyBodyPoint = (
+    cx: number,
+    cy: number,
+    cz: number,
+  ): { isArm: boolean; arm: (typeof armPts)[number]; distToHand: number; dTorso: number; dArm: number; dLeg: number } => {
+    const arm = cx < 0 ? armPts[0] : armPts[1];
+    const leg = cx < 0 ? legPts[0] : legPts[1];
+    const dTorso = torsoSDF(cx, cy, cz);
+    const dArm = evalArmSDF(arm, cx, cy, cz);
+    const dLeg = evalLegSDF(leg, cx, cy, cz);
+    const distToHand = Math.hypot(cx - arm.pHa.x, cy - arm.pHa.y, cz - arm.pHa.z);
+    const isArm = dArm < Math.min(dTorso, dLeg) + (cy > pChest.y + 0.02 * torsoH ? 0.01 : -0.008);
+    return { isArm, arm, distToHand, dTorso, dArm, dLeg };
   };
 
   // Multi-material garment assignment directly on the unified watertight mesh:
-  // 0: jacketMat (ocs_primary_tint), 1: pantsMat, 2: skinMat (neck + wrists), 3: beltMat (belt + collar)
+  // 0: jacketMat (ocs_primary_tint), 1: pantsMat, 2: skinMat (neck + wrists), 3: beltMat (belt)
   const getBodyMaterial = (cx: number, cy: number, cz: number): number => {
-    const own = isArmSleevePoint(cx, cy, cz);
+    const own = classifyBodyPoint(cx, cy, cz);
 
-    // 1) Arm sleeve & exposed wrist cuff skin
+    // 1) Arm sleeve & exposed wrist cuff skin (strictly symmetric axial plane on Left & Right!)
     if (own.isArm) {
-      if (own.distToHand < 0.054) return 2;
+      if (own.distToHand < 0.095) {
+        const ax = own.arm.pEl.x - own.arm.pHa.x;
+        const ay = own.arm.pEl.y - own.arm.pHa.y;
+        const az = own.arm.pEl.z - own.arm.pHa.z;
+        const aLen = Math.hypot(ax, ay, az) || 1;
+        const curT = ((cx - own.arm.pHa.x) * ax + (cy - own.arm.pHa.y) * ay + (cz - own.arm.pHa.z) * az) / aLen;
+        if (curT < 0.056) return 2;
+      }
       return 0;
     }
 
-    // 2) Exposed skin neck above clean crew-neck seam (zero dark bow-tie patch!)
+    // 2) Exposed skin neck above clean crew-neck seam
     if (cy > collarY && Math.hypot(cx, cz) < neckR * 1.55) {
       return 2;
     }
@@ -478,7 +561,7 @@ export function createUnifiedBodyOrganicMesh(
     return 0; // Jacket
   };
 
-  // Smooth boundary snapping keeps belt & neckline seams razor-clean on the torso WITHOUT pinching arms
+  // Smooth boundary snapping keeps belt, neckline, AND wrist sleeve cuffs razor-clean without spurs
   const snapBodySeam = (
     x: number,
     y: number,
@@ -486,8 +569,24 @@ export function createUnifiedBodyOrganicMesh(
     matA: number,
     matB: number,
   ): [number, number, number] | null => {
-    const own = isArmSleevePoint(x, y, z);
-    if (own.isArm) return null;
+    const own = classifyBodyPoint(x, y, z);
+    if (own.isArm) {
+      const isWristEdge = (matA === 2 || matB === 2) && (matA === 0 || matB === 0);
+      if (isWristEdge && own.distToHand < 0.095) {
+        const ax = own.arm.pEl.x - own.arm.pHa.x;
+        const ay = own.arm.pEl.y - own.arm.pHa.y;
+        const az = own.arm.pEl.z - own.arm.pHa.z;
+        const aLen = Math.hypot(ax, ay, az) || 1;
+        const ux = ax / aLen, uy = ay / aLen, uz = az / aLen;
+        const curT = (x - own.arm.pHa.x) * ux + (y - own.arm.pHa.y) * uy + (z - own.arm.pHa.z) * uz;
+        const targetT = 0.056;
+        const dt = targetT - curT;
+        if (Math.abs(dt) < 0.036) {
+          return [x + ux * dt, y + uy * dt, z + uz * dt];
+        }
+      }
+      return null;
+    }
     const isBeltEdge = (matA === 3 || matB === 3) && (matA === 0 || matB === 0 || matA === 1 || matB === 1);
     if (isBeltEdge && Math.abs(y - beltY) < 0.05 && Math.hypot(x, z) < pelvisRx + 0.14) {
       const targetY = matA === 0 || matB === 0 ? beltY + 0.024 : beltY - 0.024;
@@ -513,7 +612,10 @@ export function createUnifiedBodyOrganicMesh(
     sdfNormalBlend: 0.62,
   });
 
-  // Compute smooth normalized anatomical skin weights across ALL 40-bone core limbs
+  // Compute strict region-owned, side-locked, normalized anatomical skin weights:
+  // - Below armpit, arm vertices get 100% arm weights (ZERO hip/spine drag -> ZERO detached wrists!)
+  // - Pelvis/hip/leg vertices get 100% torso/leg weights (ZERO arm drag -> ZERO bat-wing spikes!)
+  // - Strict side lock eliminates ALL Left/Right cross-bleeding across the centerline!
   const pos = geo.getAttribute('position') as THREE.BufferAttribute;
   const vCount = pos.count;
   const skinIndices = new Uint16Array(vCount * 4);
@@ -524,71 +626,109 @@ export function createUnifiedBodyOrganicMesh(
     const vy = pos.getY(i);
     const vz = pos.getZ(i);
 
-    const candidates: Array<{ index: number; weight: number }> = [];
+    const a = vx < 0 ? armPts[0] : armPts[1];
+    const l = vx < 0 ? legPts[0] : legPts[1];
+    const dTorso = torsoSDF(vx, vy, vz);
+    const dArm = evalArmSDF(a, vx, vy, vz);
+    const dLeg = evalLegSDF(l, vx, vy, vz);
 
-    // Distance to torso spine column segments (height-blended smoothly)
-    const wSpineIn = smoothstep(pHips.y - 0.02, pSpine.y + 0.04, vy);
-    const wChestIn = smoothstep(pSpine.y + 0.05, pChest.y + 0.06, vy);
-    const wNeckIn = smoothstep(pChest.y + 0.2 * torsoH, pNeck.y + 0.01, vy);
-    const wHeadIn = smoothstep(pNeck.y + 0.05, pHead.y + 0.01, vy);
+    // Pure torso column weights along Y
+    const pushTorsoWeights = (entries: Array<{ index: number; weight: number }>, scale: number) => {
+      if (scale <= 1e-4) return;
+      const wSpineIn = smoothstep(pHips.y - 0.02, pSpine.y + 0.05, vy);
+      const wChestIn = smoothstep(pSpine.y + 0.05, pChest.y + 0.06, vy);
+      const wNeckIn = smoothstep(pChest.y + 0.2 * torsoH, pNeck.y + 0.01, vy);
+      const wHeadIn = smoothstep(pNeck.y + 0.05, pHead.y + 0.01, vy);
 
-    const dToSpineX = Math.abs(vx);
-    const torsoProximity = 1 - smoothstep(chestRx * 0.65, chestRx * 1.15 + 0.08, dToSpineX);
-    // Fade Hips weight smoothly down into upper thighs so knees/calves are driven purely by leg bones
-    const hipsLowerFade = smoothstep(pHips.y - 0.24, pHips.y - 0.02, vy);
+      entries.push({ index: iHips, weight: (1 - wSpineIn) * scale });
+      entries.push({ index: iSpine, weight: wSpineIn * (1 - wChestIn) * scale });
+      entries.push({ index: iChest, weight: wChestIn * (1 - wNeckIn) * scale });
+      entries.push({ index: iNeck, weight: wNeckIn * (1 - wHeadIn) * scale });
+      entries.push({ index: iHead, weight: wHeadIn * scale });
+    };
 
-    if (torsoProximity > 0.01) {
-      candidates.push({ index: iHips, weight: (1 - wSpineIn) * torsoProximity * hipsLowerFade });
-      candidates.push({ index: iSpine, weight: wSpineIn * (1 - wChestIn) * torsoProximity });
-      candidates.push({ index: iChest, weight: wChestIn * (1 - wNeckIn) * torsoProximity });
-      candidates.push({ index: iNeck, weight: wNeckIn * (1 - wHeadIn) * torsoProximity });
-      candidates.push({ index: iHead, weight: wHeadIn * torsoProximity });
-    }
-
-    // Arm capsule influences (smooth shoulder -> upperArm -> elbow -> forearm -> wrist)
-    for (const a of armPts) {
-      if ((a.side < 0 && vx > 0.02) || (a.side > 0 && vx < -0.02)) continue;
-      const dSh = distToSegment(vx, vy, vz, a.pSh.x, a.pSh.y, a.pSh.z, a.pUp.x, a.pUp.y, a.pUp.z);
+    // Continuous axial arm weights (Shoulder -> UpperArm -> C1-smooth Elbow bisector -> Forearm -> Wrist)
+    const pushArmWeights = (entries: Array<{ index: number; weight: number }>, scale: number) => {
+      if (scale <= 1e-4) return;
       const dUp = distToSegment(vx, vy, vz, a.pUp.x, a.pUp.y, a.pUp.z, a.pEl.x, a.pEl.y, a.pEl.z);
       const dLo = distToSegment(vx, vy, vz, a.pEl.x, a.pEl.y, a.pEl.z, a.pHa.x, a.pHa.y, a.pHa.z);
-      const minD = Math.min(dSh.dist, dUp.dist, dLo.dist);
-      const armFalloff = 1 - smoothstep(0.085 * thick, 0.16 * thick + 0.04, minD);
-      if (armFalloff > 0.01) {
-        // Compute dominant arm weight relative to torso near the armpit
-        const armDominance = smoothstep(chestRx * 0.55, shSpanX + 0.04, Math.abs(vx));
-        const scale = Math.max(armDominance, vy < pChest.y - 0.06 ? armFalloff : armDominance * 0.95);
-        // Smooth inverse-distance blend along Shoulder -> Upper -> Lower -> Hand
-        const wS = Math.exp(-Math.pow(dSh.dist / (0.095 * thick), 2)) * (1 - smoothstep(0.45, 0.95, dSh.t));
-        const wU = Math.exp(-Math.pow(dUp.dist / (0.1 * thick), 2)) * (dUp.t < 0.85 ? 1 : 1 - smoothstep(0.85, 1.0, dUp.t));
-        const wL = Math.exp(-Math.pow(dLo.dist / (0.09 * thick), 2)) * (dLo.t < 0.78 ? 1 : 1 - smoothstep(0.78, 1.0, dLo.t));
-        const wH = Math.exp(-Math.pow(dLo.dist / (0.08 * thick), 2)) * smoothstep(0.8, 1.0, dLo.t);
 
-        const armSum = wS + wU + wL + wH || 1;
-        candidates.push({ index: a.iSh, weight: (wS / armSum) * scale * 2.2 });
-        candidates.push({ index: a.iUp, weight: (wU / armSum) * scale * 2.2 });
-        candidates.push({ index: a.iLo, weight: (wL / armSum) * scale * 2.2 });
-        candidates.push({ index: a.iHa, weight: (wH / armSum) * scale * 2.2 });
-      }
-    }
+      const u1x = a.pEl.x - a.pUp.x;
+      const u1y = a.pEl.y - a.pUp.y;
+      const u1z = a.pEl.z - a.pUp.z;
+      const u1Len = Math.hypot(u1x, u1y, u1z) || 1;
+      const u2x = a.pHa.x - a.pEl.x;
+      const u2y = a.pHa.y - a.pEl.y;
+      const u2z = a.pHa.z - a.pEl.z;
+      const u2Len = Math.hypot(u2x, u2y, u2z) || 1;
+      const bx = u1x / u1Len + u2x / u2Len;
+      const by = u1y / u1Len + u2y / u2Len;
+      const bz = u1z / u1Len + u2z / u2Len;
+      const bLen = Math.hypot(bx, by, bz) || 1;
+      const sEl = ((vx - a.pEl.x) * bx + (vy - a.pEl.y) * by + (vz - a.pEl.z) * bz) / bLen;
 
-    // Leg capsule influences (hips -> thigh -> knee -> calf -> ankle)
-    for (const l of legPts) {
-      if (vy > pHips.y + 0.08) continue;
-      if ((l.side < 0 && vx > 0.06) || (l.side > 0 && vx < -0.06)) continue;
+      // Smooth UpperArm <-> Forearm transition across elbow bisector plane
+      const wForePhase = smoothstep(-0.052, 0.052, sEl);
+      // Smooth clavicle/shoulder lead-in near upper arm root
+      const wSh = (1 - smoothstep(0.0, 0.28, dUp.t)) * (1 - smoothstep(0.02, 0.09, Math.abs(vx) - shSpanX * 0.72)) * (1 - wForePhase);
+      // Smooth 50/50 Forearm/Hand match at pHa (aligns seamlessly with Hand SkinnedMesh wrist!)
+      const wHa = smoothstep(0.76, 1.0, dLo.t) * 0.5 * wForePhase;
+      const wUp = Math.max(0, 1 - wForePhase - wSh);
+      const wLo = Math.max(0, wForePhase - wHa);
+
+      entries.push({ index: a.iSh, weight: wSh * scale });
+      entries.push({ index: a.iUp, weight: wUp * scale });
+      entries.push({ index: a.iLo, weight: wLo * scale });
+      entries.push({ index: a.iHa, weight: wHa * scale });
+    };
+
+    // Continuous axial leg weights (Hips -> UpperLeg -> C1-smooth Knee bisector -> LowerLeg -> Foot)
+    const pushLegWeights = (entries: Array<{ index: number; weight: number }>, scale: number) => {
+      if (scale <= 1e-4) return;
       const dUp = distToSegment(vx, vy, vz, l.pHip.x, l.pHip.y, l.pHip.z, l.pKn.x, l.pKn.y, l.pKn.z);
       const dLo = distToSegment(vx, vy, vz, l.pKn.x, l.pKn.y, l.pKn.z, l.pFt.x, l.pFt.y, l.pFt.z);
-      const sideLock = l.side < 0 ? smoothstep(0.05, -0.04, vx) : smoothstep(-0.05, 0.04, vx);
-      const hipIn = smoothstep(pHips.y + 0.04, pHips.y - 0.12, vy) * sideLock;
-      if (hipIn > 0.01) {
-        const wU = Math.exp(-Math.pow(dUp.dist / (0.12 * thick), 2));
-        const wL = Math.exp(-Math.pow(dLo.dist / (0.11 * thick), 2)) * (dLo.t < 0.85 ? 1 : 1 - smoothstep(0.85, 1.0, dLo.t));
-        const wF = Math.exp(-Math.pow(dLo.dist / (0.1 * thick), 2)) * smoothstep(0.82, 1.0, dLo.t);
-        const legSum = wU + wL + wF || 1;
-        candidates.push({ index: l.iUL, weight: (wU / legSum) * hipIn * 2.4 });
-        candidates.push({ index: l.iLL, weight: (wL / legSum) * hipIn * 2.4 });
-        candidates.push({ index: l.iFt, weight: (wF / legSum) * hipIn * 2.4 });
-      }
-    }
+
+      const u1x = l.pKn.x - l.pHip.x;
+      const u1y = l.pKn.y - l.pHip.y;
+      const u1z = l.pKn.z - l.pHip.z;
+      const u1Len = Math.hypot(u1x, u1y, u1z) || 1;
+      const u2x = l.pFt.x - l.pKn.x;
+      const u2y = l.pFt.y - l.pKn.y;
+      const u2z = l.pFt.z - l.pKn.z;
+      const u2Len = Math.hypot(u2x, u2y, u2z) || 1;
+      const bx = u1x / u1Len + u2x / u2Len;
+      const by = u1y / u1Len + u2y / u2Len;
+      const bz = u1z / u1Len + u2z / u2Len;
+      const bLen = Math.hypot(bx, by, bz) || 1;
+      const sKn = ((vx - l.pKn.x) * bx + (vy - l.pKn.y) * by + (vz - l.pKn.z) * bz) / bLen;
+
+      const wLowerPhase = smoothstep(-0.056, 0.056, sKn);
+      const wHip = (1 - smoothstep(0.0, 0.3, dUp.t)) * 0.5 * (1 - wLowerPhase);
+      const wFt = smoothstep(0.78, 1.0, dLo.t) * 0.5 * wLowerPhase;
+      const wUL = Math.max(0, 1 - wLowerPhase - wHip);
+      const wLL = Math.max(0, wLowerPhase - wFt);
+
+      entries.push({ index: iHips, weight: wHip * scale });
+      entries.push({ index: l.iUL, weight: wUL * scale });
+      entries.push({ index: l.iLL, weight: wLL * scale });
+      entries.push({ index: l.iFt, weight: wFt * scale });
+    };
+
+    const candidates: Array<{ index: number; weight: number }> = [];
+    const dNonArm = Math.min(dTorso, dLeg);
+    // Smooth wide blend right across the shoulder/deltoid junction; tight crisp separation below armpit!
+    const shoulderT = smoothstep(a.pUp.y - 0.13, a.pUp.y + 0.02, vy);
+    const armBlendHalf = 0.012 + 0.068 * shoulderT;
+    const armW = 1 - smoothstep(-armBlendHalf, armBlendHalf, dArm - dNonArm);
+    const legZone = 1 - smoothstep(pHips.y - 0.07, pHips.y + 0.04, vy);
+    // Anchor crotch midline smoothly to Hips so opposite-side thighs never tear across x = 0!
+    const legMidlineFade = smoothstep(0.015, 0.078, Math.abs(vx));
+    const legW = legZone * legMidlineFade * (1 - smoothstep(-0.045, 0.045, dLeg - dTorso));
+    const nonArmW = Math.max(0, 1 - armW);
+
+    pushArmWeights(candidates, armW);
+    pushLegWeights(candidates, nonArmW * legW);
+    pushTorsoWeights(candidates, nonArmW * (1 - legW));
 
     const nw = normalizeFourWeights(candidates);
     const i4 = i * 4;
@@ -601,6 +741,8 @@ export function createUnifiedBodyOrganicMesh(
     skinWeights[i4 + 2] = nw.weights[2];
     skinWeights[i4 + 3] = nw.weights[3];
   }
+
+  smoothMeshSkinWeights(geo, skinIndices, skinWeights, 3, 0.55);
 
   geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(skinIndices, 4));
   geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skinWeights, 4));
@@ -746,29 +888,63 @@ export function createUnifiedHandOrganicMesh(
     const ly = pos.getY(i);
     const lz = pos.getZ(i);
 
-    // Distance-to-finger-capsule skinning in clean hand-local space
+    // 1) Smooth wrist hinge blend (50/50 Forearm/Hand right at ly=0 to match Body wrist seam!)
+    const wFore = smoothstep(-0.012 * s, 0.032 * s, ly) * 0.5;
+    const wPalm = 1 - wFore;
+
+    // 2) C1-smooth per-finger influence weights (NO winner-takes-all Voronoi jumps across Thumb/Index web!)
     const cands: Array<{ index: number; weight: number }> = [];
-    const wristBlend = smoothstep(-0.008 * s, 0.025 * s, ly);
-    cands.push({ index: iFore, weight: wristBlend * 0.6 });
-    cands.push({ index: iHand, weight: (1 - wristBlend * 0.5) * 1.15 });
+    const fingerContribs: Array<{ b1Idx: number; b2Idx: number; wB1: number; wB2: number }> = [];
+    let totalFingerW = 0;
 
     for (const f of fingers) {
-      const d1 = distToSegment(lx, ly, lz, f.base.x, f.base.y, f.base.z, f.mid.x, f.mid.y, f.mid.z);
-      const d2 = distToSegment(lx, ly, lz, f.mid.x, f.mid.y, f.mid.z, f.tip.x, f.tip.y, f.tip.z);
-      const b1Idx = boneIndex.get(f.bone1.name)!;
-      const b2Idx = boneIndex.get(f.bone2.name)!;
-      const reach = f.rBase * 2.1;
-      const w1 = Math.exp(-Math.pow(d1.dist / reach, 2));
-      const w2 = Math.exp(-Math.pow(d2.dist / reach, 2));
-      // Gate finger influence smoothly past palm base so knuckles flex without dragging wrist
-      const isThumb = f.name === 'Thumb';
-      const gate = isThumb
-        ? smoothstep(0.015 * s, 0.045 * s, lz)
-        : smoothstep(-0.078 * s, -0.098 * s, ly);
-      if (gate > 0.01) {
-        cands.push({ index: b1Idx, weight: w1 * gate * 3.8 });
-        cands.push({ index: b2Idx, weight: w2 * gate * 4.4 });
-      }
+      const b1x = f.mid.x - f.base.x;
+      const b1y = f.mid.y - f.base.y;
+      const b1z = f.mid.z - f.base.z;
+      const len1 = Math.hypot(b1x, b1y, b1z) || 1e-4;
+      const u1Raw = ((lx - f.base.x) * b1x + (ly - f.base.y) * b1y + (lz - f.base.z) * b1z) / (len1 * len1);
+      const d1 = distToSegment(lx, ly, lz, f.base.x, f.base.y, f.base.z, f.mid.x, f.mid.y, f.mid.z).dist;
+
+      const b2x = f.tip.x - f.mid.x;
+      const b2y = f.tip.y - f.mid.y;
+      const b2z = f.tip.z - f.mid.z;
+      const len2 = Math.hypot(b2x, b2y, b2z) || 1e-4;
+      const d2 = distToSegment(lx, ly, lz, f.mid.x, f.mid.y, f.mid.z, f.tip.x, f.tip.y, f.tip.z).dist;
+
+      const dShaft = Math.min(d1, d2);
+      // Smooth radial envelope tightly hugging this finger's shaft so Thumb & Index NEVER snap across webbing
+      const outerR = f.name === 'Thumb' ? f.rBase * 2.05 : f.rBase * 1.9;
+      const innerR = f.rBase * 1.05;
+      const radial = 1 - smoothstep(innerR, outerR, dShaft);
+      const axial = smoothstep(-0.24, 0.28, u1Raw);
+      const fW = radial * axial;
+      if (fW <= 1e-4) continue;
+
+      // Continuous bisector plane split between proximal (bone1) and distal (bone2) phalanx
+      const bx = b1x / len1 + b2x / len2;
+      const by = b1y / len1 + b2y / len2;
+      const bz = b1z / len1 + b2z / len2;
+      const bLen = Math.hypot(bx, by, bz) || 1;
+      const sMid = ((lx - f.mid.x) * bx + (ly - f.mid.y) * by + (lz - f.mid.z) * bz) / bLen;
+      const distalBlend = smoothstep(-0.014 * s, 0.014 * s, sMid);
+
+      fingerContribs.push({
+        b1Idx: boneIndex.get(f.bone1.name)!,
+        b2Idx: boneIndex.get(f.bone2.name)!,
+        wB1: fW * (1 - distalBlend),
+        wB2: fW * distalBlend,
+      });
+      totalFingerW += fW;
+    }
+
+    const fingerScale = totalFingerW > 1 ? 1 / totalFingerW : 1;
+    const wRem = Math.max(0, 1 - Math.min(1, totalFingerW));
+
+    cands.push({ index: iFore, weight: wFore * wRem });
+    cands.push({ index: iHand, weight: wPalm * wRem });
+    for (const fc of fingerContribs) {
+      cands.push({ index: fc.b1Idx, weight: fc.wB1 * fingerScale });
+      cands.push({ index: fc.b2Idx, weight: fc.wB2 * fingerScale });
     }
 
     const nw = normalizeFourWeights(cands);
@@ -789,6 +965,8 @@ export function createUnifiedHandOrganicMesh(
   }
   pos.needsUpdate = true;
   norm.needsUpdate = true;
+
+  smoothMeshSkinWeights(geo, skinIndices, skinWeights, 3, 0.5);
 
   geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(skinIndices, 4));
   geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skinWeights, 4));

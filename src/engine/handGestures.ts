@@ -127,8 +127,9 @@ export function buildHandGesturePoses(
     hand === 'left' ? ['Left'] : hand === 'right' ? ['Right'] : ['Left', 'Right'];
 
   for (const side of sides) {
-    // Left palm faces +X (curl around -Z); Right palm faces -X (curl around +Z).
-    const curlSign = side === 'Left' ? -1 : 1;
+    // Left palm faces +X (curl around +Z brings (0,-1,0) -> (+1,0,0) inward!).
+    // Right palm faces -X (curl around -Z brings (0,-1,0) -> (-1,0,0) inward!).
+    const curlSign = side === 'Left' ? 1 : -1;
     const spreadSign = side === 'Left' ? 1 : -1;
 
     for (const finger of FINGER_NAMES) {
@@ -139,21 +140,22 @@ export function buildHandGesturePoses(
         out[`${side}${finger}1`] = {
           rotation: {
             x: c1 * 0.65,
-            y: spreadSign * (sp * 0.6 + 10),
-            z: curlSign * c1 * 0.5,
+            y: spreadSign * (sp * 0.5 + 8),
+            z: curlSign * c1 * 0.55,
           },
         };
         out[`${side}${finger}2`] = {
           rotation: {
-            x: c2 * 0.55,
+            x: c2 * 0.45,
             y: 0,
-            z: curlSign * c2 * 0.45,
+            z: curlSign * c2 * 0.5,
           },
         };
       } else {
+        // Negative X rotation moves (0,-1,0) toward +Z (toward Index/Thumb); positive toward -Z (Pinky)
         out[`${side}${finger}1`] = {
           rotation: {
-            x: sp * 0.85,
+            x: -sp * 0.85,
             y: 0,
             z: curlSign * c1,
           },
