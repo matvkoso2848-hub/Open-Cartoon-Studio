@@ -5,6 +5,7 @@ import {
   AnimationClipInstance,
   BoneTransformData,
   CameraPreset,
+  CharacterProportions,
   FacePoseData,
   FacialClipAsset,
   GazeTargetData,
@@ -848,6 +849,14 @@ export default function App() {
     setProject((prev) => ({
       ...prev,
       objects: prev.objects.map((o) => (o.id === id ? { ...o, color } : o)),
+    }));
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleUpdateProportions = useCallback((id: string, proportions: CharacterProportions) => {
+    setProject((prev) => ({
+      ...prev,
+      objects: prev.objects.map((o) => (o.id === id ? { ...o, proportions } : o)),
     }));
     setHasUnsavedChanges(true);
   }, []);
@@ -2097,6 +2106,7 @@ export default function App() {
     onUpdateTransform: handleUpdateTransform,
     onResetTransform: handleResetTransform,
     onUpdateColor: handleUpdateColor,
+    onUpdateProportions: handleUpdateProportions,
     onDeleteObject: handleDeleteObject,
     onAddKeyframe: handleAddKeyframe,
     onRemoveKeyframe: handleRemoveKeyframe,

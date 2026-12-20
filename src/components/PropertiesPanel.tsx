@@ -16,6 +16,7 @@ import {
   AnimationClipInstance,
   AnimationTrack,
   BoneTransformData,
+  CharacterProportions,
   FacePoseData,
   FacialClipAsset,
   GazeTargetData,
@@ -30,6 +31,13 @@ import {
   Vec3,
   roundNum,
 } from '../types/studio';
+import {
+  CHARACTER_BODY_PRESETS,
+  PROPORTION_SLIDERS,
+  cloneCharacterProportions,
+  createDefaultCharacterProportions,
+  detectActiveBodyPreset,
+} from '../engine/characterProportions';
 import { RigPanel } from './RigPanel';
 import { FacePanel } from './FacePanel';
 import { AnimationPanel } from './AnimationPanel';
@@ -45,6 +53,7 @@ interface PropertiesPanelProps {
   onUpdateTransform: (id: string, transform: TransformData) => void;
   onResetTransform: (id: string) => void;
   onUpdateColor: (id: string, color: string) => void;
+  onUpdateProportions?: (id: string, proportions: CharacterProportions) => void;
   onDeleteObject: (id: string) => void;
   onAddKeyframe: () => void;
   onRemoveKeyframe: (frame: number) => void;
@@ -252,6 +261,7 @@ export function PropertiesPanel({
   onUpdateTransform,
   onResetTransform,
   onUpdateColor,
+  onUpdateProportions,
   onDeleteObject,
   onAddKeyframe,
   onRemoveKeyframe,
@@ -637,6 +647,83 @@ export function PropertiesPanel({
             </div>
           </section>
         )}
+
+        {/* Character Body Proportions (V0.5 procedural humanoids) */}
+        {selectedObject.kind === 'humanoid' && onUpdateProportions && (() => {
+          const currentProps = cloneCharacterProportions(selectedObject.proportions);
+          const activePreset = detectActiveBodyPreset(currentProps);
+          return (
+            <section className="border-b border-[#2c313d] p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-[#d7dce5]">Body Proportions</h3>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateProportions(selectedObject.id, createDefaultCharacterProportions())
+                  }
+                  className="inline-flex items-center gap-1 rounded border border-[#343b4b] bg-[#1a1e26] px-2 py-0.5 text-[10px] font-medium text-[#c5ccd9] transition-colors hover:border-[#4b556b] hover:text-white"
+                  title="Reset proportions to default cartoon build"
+                >
+                  <RotateCcw className="h-2.5 w-2.5" />
+                  Reset
+                </button>
+              </div>
+              <div className="mb-2.5 grid grid-cols-3 gap-1">
+                {CHARACTER_BODY_PRESETS.map((preset) => {
+                  const isSelected = activePreset === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() =>
+                        onUpdateProportions(selectedObject.id, { ...preset.proportions })
+                      }
+                      title={preset.description}
+                      className={`h-7 rounded border px-1.5 text-[10px] font-medium transition-colors ${
+                        isSelected
+                          ? 'border-amber-500/80 bg-amber-500/15 text-amber-200'
+                          : 'border-[#303746] bg-[#171a21] text-[#b4bccb] hover:border-[#465066] hover:text-white'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="space-y-1.5">
+                {PROPORTION_SLIDERS.map((sl) => {
+                  const val = currentProps[sl.key];
+                  return (
+                    <label key={sl.key} className="block">
+                      <div className="mb-0.5 flex items-center justify-between text-[10px]">
+                        <span className="text-[#96a0b2]">{sl.label}</span>
+                        <span className="font-mono-num text-[#d4d9e2]">
+                          {val.toFixed(2)}×
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label={sl.label}
+                        min={sl.min}
+                        max={sl.max}
+                        step={sl.step}
+                        value={val}
+                        onChange={(e) => {
+                          const nextVal = Number(e.target.value);
+                          onUpdateProportions(selectedObject.id, {
+                            ...currentProps,
+                            [sl.key]: nextVal,
+                          });
+                        }}
+                        className="h-1.5 w-full cursor-pointer accent-amber-500"
+                      />
+                    </label>
+                  );
+                })}
+              </div>
+            </section>
+          );
+        })()}
 
         {/* Model Info (always shown cleanly for GLB/GLTF imports) */}
         {meta && (

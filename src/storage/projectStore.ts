@@ -21,6 +21,7 @@ import {
   Vec3,
 } from '../types/studio';
 import { countTotalKeyframes } from '../engine/animationEngine';
+import { sanitizeCharacterProportions } from '../engine/characterProportions';
 import { PHONEME_ORDER, sanitizeFacePose } from '../engine/facialRig';
 
 const DB_NAME = 'open-cartoon-studio-db';
@@ -448,6 +449,7 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
     const gazeTarget = sanitizeGazeTarget(o.gazeTarget);
     const faceSettings = sanitizeFaceSettings(o.faceSettings);
     const phonemeTrack = sanitizePhonemeTrack(o.phonemeTrack);
+    const proportions = kind === 'humanoid' ? sanitizeCharacterProportions(o.proportions) : undefined;
 
     safeObjects.push({
       id,
@@ -477,6 +479,7 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
       ...(gazeTarget ? { gazeTarget } : {}),
       ...(faceSettings ? { faceSettings } : {}),
       ...(phonemeTrack ? { phonemeTrack } : {}),
+      ...(proportions ? { proportions } : {}),
     });
   }
 

@@ -1,3 +1,6 @@
+import type { CharacterProportions } from '../engine/characterProportions';
+export type { CharacterProportions };
+
 export interface Vec3 {
   x: number;
   y: number;
@@ -333,6 +336,8 @@ export interface SceneObjectData {
   faceSettings?: ProceduralFaceSettings;
   /** Dialogue / phoneme lip-sync timeline events (Version 0.4) */
   phonemeTrack?: PhonemeKeyframe[];
+  /** Adjustable procedural humanoid body proportions (Version 0.5) */
+  proportions?: CharacterProportions;
 }
 
 /**
@@ -461,9 +466,9 @@ export function createId(prefix = 'obj'): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
 
-/** Builds a clean default starter project (schemaVersion 3) with the skinned 40-bone humanoid character and starter wave + motion keyframes. */
+/** Builds a clean default starter project (schemaVersion 5) with the skinned 40-bone humanoid character and starter wave + motion keyframes. */
 export function createDefaultProject(): StudioProject {
   const now = new Date().toISOString();
   const humanoidId = 'char_demo_humanoid';

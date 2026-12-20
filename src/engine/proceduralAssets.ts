@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { ModelMetadata, PrimitiveKind, Vec3, roundNum } from '../types/studio';
+import { CharacterProportions, ModelMetadata, PrimitiveKind, Vec3, roundNum } from '../types/studio';
 import { createRiggedSampleHumanoid } from './humanoidRig';
 
 /**
@@ -192,8 +192,12 @@ export function createStudioFloorTexture(maxAnisotropy: number): THREE.CanvasTex
  * Builds the Sample Humanoid demonstration character using a real 20-bone
  * hierarchical THREE.Bone skeleton pivoted at bottom-center (y = 0).
  */
-export function createSampleHumanoid(objectId: string, jacketColor = '#e07a3f'): THREE.Group {
-  return createRiggedSampleHumanoid(objectId, jacketColor);
+export function createSampleHumanoid(
+  objectId: string,
+  jacketColor = '#e07a3f',
+  proportions?: CharacterProportions,
+): THREE.Group {
+  return createRiggedSampleHumanoid(objectId, jacketColor, proportions);
 }
 
 /**

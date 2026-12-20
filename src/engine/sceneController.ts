@@ -32,6 +32,7 @@ import {
   createBoneOverlay,
   inspectSkeleton,
 } from './rigInspector';
+import { areProportionsEqual } from './characterProportions';
 import { getChainEndLocalPosition, solveChainOnRig } from './ikSolver';
 import { HUMANOID_IK_CHAINS } from './humanoidRig';
 import {
@@ -1084,6 +1085,44 @@ export class SceneController {
         const prevFace = existing.data.facePose;
         const prevMorphs = existing.data.morphWeights;
         const prevGaze = existing.data.gazeTarget;
+        const prevProportions = existing.data.proportions;
+
+        // V0.5: Rebuild procedural humanoid geometry & skeleton live when proportions change
+        if (
+          objData.kind === 'humanoid' &&
+          !areProportionsEqual(prevProportions, objData.proportions)
+        ) {
+          const savedAnimBones = existing.lastAnimatedBonePoses;
+          const savedAnimFace = existing.lastAnimatedFacePose;
+          const savedAnimMorphs = existing.lastAnimatedMorphWeights;
+          if (existing.boneOverlay) {
+            existing.boneOverlay.dispose();
+            existing.boneOverlay = null;
+          }
+          this.disposeEntryIKMarkers(existing);
+          this.scene.remove(existing.root);
+          disposeObjectSubtree(existing.root);
+          this.entries.delete(objData.id);
+
+          const rebuiltRoot = createSampleHumanoid(
+            objData.id,
+            objData.color,
+            objData.proportions,
+          );
+          this.mountEntry(objData, rebuiltRoot, []);
+          const mounted = this.entries.get(objData.id);
+          if (mounted) {
+            mounted.lastAnimatedBonePoses = savedAnimBones;
+            mounted.lastAnimatedFacePose = savedAnimFace;
+            mounted.lastAnimatedMorphWeights = savedAnimMorphs;
+            if (mounted.rig) {
+              this.composeEntryPose(mounted, savedAnimBones);
+            }
+            this.applyEntryFaceAndMorphs(mounted, savedAnimFace, savedAnimMorphs);
+          }
+          continue;
+        }
+
         existing.data = objData;
         existing.root.visible = objData.visible;
         existing.root.name = objData.name;
@@ -1185,7 +1224,7 @@ export class SceneController {
 
       const root =
         objData.kind === 'humanoid'
-          ? createSampleHumanoid(objData.id, objData.color)
+          ? createSampleHumanoid(objData.id, objData.color, objData.proportions)
           : createPrimitiveProp(objData.id, objData.kind, objData.color);
 
       this.mountEntry(objData, root, []);
