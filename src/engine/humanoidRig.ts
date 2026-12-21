@@ -1337,7 +1337,11 @@ export function createRiggedSampleHumanoid(
     const upperArm = registerBone(
       makeBone(`${label}UpperArm`, side * (0.118 + 0.052 * shW) * (0.86 + 0.14 * chS), -0.038 * torsoH, 0),
     );
-    upperArm.rotation.z = side * 0.16; // Graceful relaxed A-pose with sloped shoulders
+    const armClearance = Math.max(
+      0,
+      (p.limbThickness - 0.96) * 0.18 + (p.waistWidth - shW) * 0.22 + (0.95 - armL) * 0.25,
+    );
+    upperArm.rotation.z = side * (0.2 + Math.min(0.24, armClearance)); // Graceful relaxed A-pose with guaranteed elbow-to-torso clearance
     shoulder.add(upperArm);
 
     const forearm = registerBone(makeBone(`${label}Forearm`, 0, -0.34 * armL, 0));

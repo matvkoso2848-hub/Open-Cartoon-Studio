@@ -69,9 +69,13 @@ function normalizeFourWeights(
 }
 
 /**
- * Topological Laplacian smoothing of skin weights across shared mesh edges.
- * Smooths transitions at attached anatomical creases (armpits, crotch, elbows, knees,
- * knuckle webbing) while NEVER bleeding weights across disconnected air gaps.
+ * Region-aware topological Laplacian smoothing of skin weights across shared mesh edges.
+ * Smooths transitions within each valid anatomical region and across the attached
+ * shoulder/deltoid junction while STRICTLY preventing:
+ *  - Left <-> Right cross-side bleeding (and keeping midline anchored to core bones)
+ *  - Forearm/Hand weights bleeding onto Torso, Pelvis, Hips, or Legs
+ *  - Torso/Hips/Spine/Chest weights bleeding onto hanging Lower Arms / Elbows / Wrists
+ *  - Arm weights bleeding onto Legs (or vice versa)
  */
 function smoothMeshSkinWeights(
   geo: THREE.BufferGeometry,
@@ -79,6 +83,7 @@ function smoothMeshSkinWeights(
   skinWeights: Float32Array,
   iterations: number,
   blend = 0.5,
+  allowedBoneFilter?: (vertIndex: number, boneIndex: number) => boolean,
 ): void {
   const pos = geo.getAttribute('position') as THREE.BufferAttribute;
   const idx = geo.getIndex();
@@ -121,6 +126,7 @@ function smoothMeshSkinWeights(
         const w = curW[v4 + k];
         if (w <= 1e-6) continue;
         const b = curIdx[v4 + k];
+        if (allowedBoneFilter && !allowedBoneFilter(v, b)) continue;
         accum.set(b, (accum.get(b) ?? 0) + w * selfShare);
       }
       for (let n = 0; n < nbrs.length; n++) {
@@ -129,8 +135,18 @@ function smoothMeshSkinWeights(
           const w = curW[n4 + k];
           if (w <= 1e-6) continue;
           const b = curIdx[n4 + k];
+          if (allowedBoneFilter && !allowedBoneFilter(v, b)) continue;
           accum.set(b, (accum.get(b) ?? 0) + w * nbrShare);
         }
+      }
+
+      // If filtering rejected everything on an isolated vertex, preserve its original weights
+      if (accum.size === 0) {
+        for (let k = 0; k < 4; k++) {
+          nextIdx[v4 + k] = curIdx[v4 + k];
+          nextW[v4 + k] = curW[v4 + k];
+        }
+        continue;
       }
 
       const entries: Array<{ index: number; weight: number }> = [];
@@ -384,11 +400,12 @@ export function createUnifiedBodyOrganicMesh(
 
   const evalArmSDF = (a: (typeof armPts)[number], x: number, y: number, z: number): number => {
     // Soft rounded deltoid cap sloping naturally into upper arm (no square shoulder pads!)
+    const deltoidScaleY = Math.min(1.0, 0.45 + 0.55 * p.armLength);
     const dDeltoid = sdEllipsoid(
       x, y, z,
       a.pUp.x, a.pUp.y - 0.008, a.pUp.z,
       0.086 * thick * (0.9 + 0.1 * shW),
-      0.098 * thick,
+      0.098 * thick * deltoidScaleY,
       0.086 * thick,
     );
 
@@ -489,10 +506,13 @@ export function createUnifiedBodyOrganicMesh(
     let d = torsoSDF(x, y, z);
     for (const a of armPts) {
       if ((a.side < 0 && x > 0.05) || (a.side > 0 && x < -0.05)) continue;
-      // Smoothly blend deltoid/shoulder into torso, but ramp smin radius down to crisp separation
-      // below the armpit so hanging arms NEVER fuse to the ribcage, waist, or hips!
-      const shoulderBlend = smoothstep(a.pUp.y - 0.135, a.pUp.y + 0.015, y);
-      const kArm = 0.004 + 0.054 * shoulderBlend;
+      // Scale armpit blend height to actual upper-arm length so compact presets (chibi/stocky)
+      // never fuse the upper arm down near the elbow!
+      const uArmLen = Math.hypot(a.pEl.x - a.pUp.x, a.pEl.y - a.pUp.y, a.pEl.z - a.pUp.z);
+      const shLowOff = Math.min(0.14, Math.max(0.065, 0.34 * uArmLen));
+      const shHighOff = Math.min(0.025, Math.max(0.012, 0.06 * uArmLen));
+      const shoulderBlend = smoothstep(a.pUp.y - shLowOff, a.pUp.y + shHighOff, y);
+      const kArm = 0.004 + 0.052 * shoulderBlend;
       d = smin(d, evalArmSDF(a, x, y, z), kArm);
     }
     for (const l of legPts) {
@@ -620,6 +640,22 @@ export function createUnifiedBodyOrganicMesh(
   const vCount = pos.count;
   const skinIndices = new Uint16Array(vCount * 4);
   const skinWeights = new Float32Array(vCount * 4);
+  // Anatomical region tags for strict region-aware smoothing:
+  // 0 = Torso/Pelvis/Neck/Head, 1 = Left Shoulder/UpperArm junction, 2 = Right Shoulder/UpperArm junction,
+  // 3 = Left LowerArm/Elbow/Wrist, 4 = Right LowerArm/Elbow/Wrist, 5 = Left Leg, 6 = Right Leg
+  const vertRegion = new Uint8Array(vCount);
+  const armLowY = armPts.map((a) => {
+    const uArmLen = Math.hypot(a.pEl.x - a.pUp.x, a.pEl.y - a.pUp.y, a.pEl.z - a.pUp.z);
+    return a.pUp.y - Math.min(0.14, Math.max(0.065, 0.34 * uArmLen));
+  });
+  const armHighY = armPts.map((a) => {
+    const uArmLen = Math.hypot(a.pEl.x - a.pUp.x, a.pEl.y - a.pUp.y, a.pEl.z - a.pUp.z);
+    return a.pUp.y + Math.min(0.025, Math.max(0.012, 0.06 * uArmLen));
+  });
+  const armForeGuardY = armPts.map((a) => {
+    const uArmLen = Math.hypot(a.pEl.x - a.pUp.x, a.pEl.y - a.pUp.y, a.pEl.z - a.pUp.z);
+    return a.pUp.y - 0.18 * uArmLen;
+  });
 
   for (let i = 0; i < vCount; i++) {
     const vx = pos.getX(i);
@@ -669,8 +705,10 @@ export function createUnifiedBodyOrganicMesh(
 
       // Smooth UpperArm <-> Forearm transition across elbow bisector plane
       const wForePhase = smoothstep(-0.052, 0.052, sEl);
-      // Smooth clavicle/shoulder lead-in near upper arm root
-      const wSh = (1 - smoothstep(0.0, 0.28, dUp.t)) * (1 - smoothstep(0.02, 0.09, Math.abs(vx) - shSpanX * 0.72)) * (1 - wForePhase);
+      // Keep clavicle/shoulder bridge focused inboard of the deltoid cap so raised arms retain
+      // full rounded shoulder volume without LBS midpoint collapse!
+      const wShInboard = 1 - smoothstep(0.01, 0.09, Math.abs(vx) - shSpanX * 0.78);
+      const wSh = (1 - smoothstep(0.0, 0.32, dUp.t)) * wShInboard * 0.38 * (1 - wForePhase);
       // Smooth 50/50 Forearm/Hand match at pHa (aligns seamlessly with Hand SkinnedMesh wrist!)
       const wHa = smoothstep(0.76, 1.0, dLo.t) * 0.5 * wForePhase;
       const wUp = Math.max(0, 1 - wForePhase - wSh);
@@ -716,15 +754,28 @@ export function createUnifiedBodyOrganicMesh(
 
     const candidates: Array<{ index: number; weight: number }> = [];
     const dNonArm = Math.min(dTorso, dLeg);
-    // Smooth wide blend right across the shoulder/deltoid junction; tight crisp separation below armpit!
-    const shoulderT = smoothstep(a.pUp.y - 0.13, a.pUp.y + 0.02, vy);
-    const armBlendHalf = 0.012 + 0.068 * shoulderT;
+    const sideIdx = a.side < 0 ? 0 : 1;
+    // Smooth wide blend right across the shoulder/deltoid junction scaled to upper-arm length
+    const shoulderT = smoothstep(armLowY[sideIdx], armHighY[sideIdx], vy);
+    const armBlendHalf = 0.036 + 0.056 * shoulderT;
     const armW = 1 - smoothstep(-armBlendHalf, armBlendHalf, dArm - dNonArm);
     const legZone = 1 - smoothstep(pHips.y - 0.07, pHips.y + 0.04, vy);
     // Anchor crotch midline smoothly to Hips so opposite-side thighs never tear across x = 0!
     const legMidlineFade = smoothstep(0.015, 0.078, Math.abs(vx));
     const legW = legZone * legMidlineFade * (1 - smoothstep(-0.045, 0.045, dLeg - dTorso));
     const nonArmW = Math.max(0, 1 - armW);
+
+    // Assign continuous region ownership from initial armW so smoothing NEVER clamps blended
+    // armpit vertices to 0% or 100%, while still blocking cross-region bleeding!
+    if (armW > 0.99 && vy < armLowY[sideIdx]) {
+      vertRegion[i] = a.side < 0 ? 3 : 4;
+    } else if (armW >= 0.01) {
+      vertRegion[i] = a.side < 0 ? 1 : 2;
+    } else if (vy < pHips.y - 0.02 && Math.abs(vx) > 0.012) {
+      vertRegion[i] = l.side < 0 ? 5 : 6;
+    } else {
+      vertRegion[i] = 0;
+    }
 
     pushArmWeights(candidates, armW);
     pushLegWeights(candidates, nonArmW * legW);
@@ -742,7 +793,50 @@ export function createUnifiedBodyOrganicMesh(
     skinWeights[i4 + 3] = nw.weights[3];
   }
 
-  smoothMeshSkinWeights(geo, skinIndices, skinWeights, 3, 0.55);
+  // Precompute fast bone-category flags for region-aware smoothing filter
+  const boneNames = skeleton.bones.map((b) => b.name);
+  const boneSide = boneNames.map((n) => (n.startsWith('Left') ? -1 : n.startsWith('Right') ? 1 : 0));
+  const isCoreBone = boneNames.map((n) => n === 'Hips' || n === 'Spine' || n === 'Chest' || n === 'Neck' || n === 'Head');
+  const isForeOrHand = boneNames.map((n) => n.includes('Forearm') || n.includes('Hand'));
+  const isArmBone = boneNames.map((n) => n.includes('Shoulder') || n.includes('UpperArm') || n.includes('Forearm') || n.includes('Hand'));
+  const isLegBone = boneNames.map((n) => n.includes('UpperLeg') || n.includes('LowerLeg') || n.includes('Foot'));
+
+  const allowedBodyBone = (v: number, b: number): boolean => {
+    const vx = pos.getX(v);
+    const vy = pos.getY(v);
+    const bs = boneSide[b];
+    // Strict side lock: zero Left<->Right bleeding across the midline!
+    if (vx < -0.008 && bs === 1) return false;
+    if (vx > 0.008 && bs === -1) return false;
+    if (Math.abs(vx) <= 0.008 && bs !== 0) return false;
+
+    const reg = vertRegion[v];
+    if (reg === 0) {
+      // Torso/pelvis/neck/head: never accept Forearm/Hand; only accept Shoulder/UpperArm near shoulder height
+      if (isForeOrHand[b]) return false;
+      const sideIdx = vx < 0 ? 0 : 1;
+      if (isArmBone[b] && vy < armLowY[sideIdx]) return false;
+      return true;
+    }
+    if (reg === 1 || reg === 2) {
+      // Continuous shoulder/armpit/upper-arm bridge: keep Chest/Spine/Shoulder/UpperArm compatible
+      // so smoothing NEVER strips a vertex's own blended weights into a 0%/100% cliff!
+      if (isLegBone[b]) return false;
+      if (b === iHips) return false;
+      const sideIdx = reg === 1 ? 0 : 1;
+      if (isForeOrHand[b] && vy > armForeGuardY[sideIdx]) return false;
+      return true;
+    }
+    if (reg === 3 || reg === 4) {
+      // Pure hanging lower arm / elbow / forearm / wrist: strictly arm-owned (0% Torso/Hips/Spine/Chest/Leg!)
+      if (!isArmBone[b]) return false;
+      return bs === (reg === 3 ? -1 : 1);
+    }
+    // reg 5 (Left Leg) or 6 (Right Leg): strictly Hips + same-side leg bones (+ Spine near hip rim)
+    return b === iHips || (isLegBone[b] && bs === (reg === 5 ? -1 : 1)) || (isCoreBone[b] && vy > pHips.y - 0.08);
+  };
+
+  smoothMeshSkinWeights(geo, skinIndices, skinWeights, 3, 0.55, allowedBodyBone);
 
   geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(skinIndices, 4));
   geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skinWeights, 4));
