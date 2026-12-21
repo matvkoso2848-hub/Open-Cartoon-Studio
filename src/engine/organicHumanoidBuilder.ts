@@ -640,9 +640,9 @@ export function createUnifiedBodyOrganicMesh(
   const vCount = pos.count;
   const skinIndices = new Uint16Array(vCount * 4);
   const skinWeights = new Float32Array(vCount * 4);
-  // Anatomical region tags for strict region-aware smoothing:
-  // 0 = Torso/Pelvis/Neck/Head, 1 = Left Shoulder/UpperArm junction, 2 = Right Shoulder/UpperArm junction,
-  // 3 = Left LowerArm/Elbow/Wrist, 4 = Right LowerArm/Elbow/Wrist, 5 = Left Leg, 6 = Right Leg
+  // Anatomical region tags for strict region-aware smoothing (side -1 = -X Right, +1 = +X Left):
+  // 0 = Torso/Pelvis/Neck/Head, 1 = Right Shoulder/UpperArm junction, 2 = Left Shoulder/UpperArm junction,
+  // 3 = Right LowerArm/Elbow/Wrist, 4 = Left LowerArm/Elbow/Wrist, 5 = Right Leg, 6 = Left Leg
   const vertRegion = new Uint8Array(vCount);
   const armLowY = armPts.map((a) => {
     const uArmLen = Math.hypot(a.pEl.x - a.pUp.x, a.pEl.y - a.pUp.y, a.pEl.z - a.pUp.z);
@@ -795,7 +795,7 @@ export function createUnifiedBodyOrganicMesh(
 
   // Precompute fast bone-category flags for region-aware smoothing filter
   const boneNames = skeleton.bones.map((b) => b.name);
-  const boneSide = boneNames.map((n) => (n.startsWith('Left') ? -1 : n.startsWith('Right') ? 1 : 0));
+  const boneSide = boneNames.map((n) => (n.startsWith('Left') ? 1 : n.startsWith('Right') ? -1 : 0));
   const isCoreBone = boneNames.map((n) => n === 'Hips' || n === 'Spine' || n === 'Chest' || n === 'Neck' || n === 'Head');
   const isForeOrHand = boneNames.map((n) => n.includes('Forearm') || n.includes('Hand'));
   const isArmBone = boneNames.map((n) => n.includes('Shoulder') || n.includes('UpperArm') || n.includes('Forearm') || n.includes('Hand'));
@@ -832,7 +832,7 @@ export function createUnifiedBodyOrganicMesh(
       if (!isArmBone[b]) return false;
       return bs === (reg === 3 ? -1 : 1);
     }
-    // reg 5 (Left Leg) or 6 (Right Leg): strictly Hips + same-side leg bones (+ Spine near hip rim)
+    // reg 5 (Right Leg at -X) or 6 (Left Leg at +X): strictly Hips + same-side leg bones (+ Spine near hip rim)
     return b === iHips || (isLegBone[b] && bs === (reg === 5 ? -1 : 1)) || (isCoreBone[b] && vy > pHips.y - 0.08);
   };
 

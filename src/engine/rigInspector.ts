@@ -430,3 +430,271 @@ export function createBoneOverlay(
     dispose,
   };
 }
+
+export interface AnatomyDiagnosticReport {
+  convention: {
+    up: [number, number, number];
+    forward: [number, number, number];
+    backward: [number, number, number];
+    anatomicalLeft: [number, number, number];
+    anatomicalRight: [number, number, number];
+  };
+  boneWorldPositions: Record<string, { x: number; y: number; z: number }>;
+  sideChecks: {
+    leftShoulderXPositive: boolean | null;
+    rightShoulderXNegative: boolean | null;
+    leftHandXPositive: boolean | null;
+    rightHandXNegative: boolean | null;
+    leftFootXPositive: boolean | null;
+    rightFootXNegative: boolean | null;
+    allValid: boolean;
+  };
+}
+
+export interface CoordinateDiagnosticHandle {
+  group: THREE.Group;
+  update: () => void;
+  dispose: () => void;
+}
+
+const DIAGNOSTIC_BONE_NAMES = [
+  'Head',
+  'Chest',
+  'Hips',
+  'LeftShoulder',
+  'RightShoulder',
+  'LeftHand',
+  'RightHand',
+  'LeftFoot',
+  'RightFoot',
+];
+
+function drawLabelSprite(
+  canvas: HTMLCanvasElement,
+  text: string,
+  accentHex: string,
+): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = 'rgba(15, 19, 27, 0.86)';
+  ctx.strokeStyle = accentHex;
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.roundRect(4, 4, w - 8, h - 8, 12);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.font = 'bold 26px monospace';
+  ctx.fillStyle = accentHex;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, w * 0.5, h * 0.5);
+}
+
+/**
+ * Returns a structured report verifying that anatomical Left/Right bones sit on
+ * the correct local side (+X = Left, -X = Right, +Z = Front, +Y = Up).
+ */
+export function getAnatomyDiagnosticReport(
+  objectRoot: THREE.Object3D,
+  rig: InspectedRig,
+): AnatomyDiagnosticReport {
+  objectRoot.updateMatrixWorld(true);
+  const invRoot = objectRoot.matrixWorld.clone().invert();
+  const tmp = new THREE.Vector3();
+  const positions: Record<string, { x: number; y: number; z: number }> = {};
+  const localX: Record<string, number> = {};
+
+  for (const name of DIAGNOSTIC_BONE_NAMES) {
+    const bone = rig.boneMap.get(name);
+    if (!bone) continue;
+    bone.getWorldPosition(tmp);
+    positions[name] = {
+      x: roundNum(tmp.x, 3),
+      y: roundNum(tmp.y, 3),
+      z: roundNum(tmp.z, 3),
+    };
+    tmp.applyMatrix4(invRoot);
+    localX[name] = tmp.x;
+  }
+
+  const leftShoulderXPositive = 'LeftShoulder' in localX ? localX.LeftShoulder > 0 : null;
+  const rightShoulderXNegative = 'RightShoulder' in localX ? localX.RightShoulder < 0 : null;
+  const leftHandXPositive = 'LeftHand' in localX ? localX.LeftHand > 0 : null;
+  const rightHandXNegative = 'RightHand' in localX ? localX.RightHand < 0 : null;
+  const leftFootXPositive = 'LeftFoot' in localX ? localX.LeftFoot > 0 : null;
+  const rightFootXNegative = 'RightFoot' in localX ? localX.RightFoot < 0 : null;
+
+  const checks = [
+    leftShoulderXPositive,
+    rightShoulderXNegative,
+    leftHandXPositive,
+    rightHandXNegative,
+    leftFootXPositive,
+    rightFootXNegative,
+  ].filter((c): c is boolean => c !== null);
+
+  return {
+    convention: {
+      up: [0, 1, 0],
+      forward: [0, 0, 1],
+      backward: [0, 0, -1],
+      anatomicalLeft: [1, 0, 0],
+      anatomicalRight: [-1, 0, 0],
+    },
+    boneWorldPositions: positions,
+    sideChecks: {
+      leftShoulderXPositive,
+      rightShoulderXNegative,
+      leftHandXPositive,
+      rightHandXNegative,
+      leftFootXPositive,
+      rightFootXNegative,
+      allValid: checks.length > 0 && checks.every(Boolean),
+    },
+  };
+}
+
+/**
+ * Builds a toggleable 3D coordinate & anatomy diagnostic overlay anchored to `objectRoot`:
+ *  - Forward (+Z) cyan arrow
+ *  - Backward (-Z) purple arrow
+ *  - Anatomical Left (+X) green arrow
+ *  - Anatomical Right (-X) red arrow
+ *  - Up (+Y) amber arrow
+ *  - Live bone name + world coordinate sprites for key anatomical joints
+ */
+export function createCoordinateDiagnosticOverlay(
+  objectId: string,
+  objectRoot: THREE.Object3D,
+  rig: InspectedRig,
+): CoordinateDiagnosticHandle {
+  const group = new THREE.Group();
+  group.name = `${objectRoot.name || 'Character'} Coordinate Diagnostic`;
+  group.userData.isCoordinateDiagnostic = true;
+  group.userData.studioObjectId = objectId;
+
+  const origin = new THREE.Vector3(0, 0.04, 0);
+  const axisSpecs: Array<{ dir: THREE.Vector3; len: number; color: number; hex: string; label: string }> = [
+    { dir: new THREE.Vector3(0, 0, 1), len: 0.72, color: 0x38bdf8, hex: '#38bdf8', label: 'FWD +Z' },
+    { dir: new THREE.Vector3(0, 0, -1), len: 0.56, color: 0xa78bfa, hex: '#a78bfa', label: 'BACK -Z' },
+    { dir: new THREE.Vector3(1, 0, 0), len: 0.68, color: 0x4ade80, hex: '#4ade80', label: 'LEFT +X' },
+    { dir: new THREE.Vector3(-1, 0, 0), len: 0.68, color: 0xf87171, hex: '#f87171', label: 'RIGHT -X' },
+    { dir: new THREE.Vector3(0, 1, 0), len: 0.68, color: 0xfbbf24, hex: '#fbbf24', label: 'UP +Y' },
+  ];
+
+  const textures: THREE.CanvasTexture[] = [];
+  const materials: THREE.SpriteMaterial[] = [];
+  const arrows: THREE.ArrowHelper[] = [];
+
+  for (const spec of axisSpecs) {
+    const arrow = new THREE.ArrowHelper(spec.dir, origin, spec.len, spec.color, 0.12, 0.075);
+    arrow.renderOrder = 1090;
+    arrow.traverse((child) => {
+      const m = (child as THREE.Mesh | THREE.Line).material as THREE.Material | undefined;
+      if (m) {
+        m.depthTest = false;
+        m.depthWrite = false;
+        m.transparent = true;
+      }
+      child.renderOrder = 1090;
+    });
+    group.add(arrow);
+    arrows.push(arrow);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 64;
+    drawLabelSprite(canvas, spec.label, spec.hex);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const mat = new THREE.SpriteMaterial({
+      map: tex,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.position.copy(origin).addScaledVector(spec.dir, spec.len + 0.11);
+    sprite.scale.set(0.36, 0.09, 1);
+    sprite.renderOrder = 1100;
+    group.add(sprite);
+    textures.push(tex);
+    materials.push(mat);
+  }
+
+  interface BoneLabelEntry {
+    bone: THREE.Bone;
+    name: string;
+    hex: string;
+    canvas: HTMLCanvasElement;
+    tex: THREE.CanvasTexture;
+    sprite: THREE.Sprite;
+    lastText: string;
+  }
+
+  const boneLabels: BoneLabelEntry[] = [];
+  for (const name of DIAGNOSTIC_BONE_NAMES) {
+    const bone = rig.boneMap.get(name);
+    if (!bone) continue;
+    const hex = name.startsWith('Left')
+      ? '#4ade80'
+      : name.startsWith('Right')
+        ? '#f87171'
+        : '#fbbf24';
+    const canvas = document.createElement('canvas');
+    canvas.width = 512;
+    canvas.height = 64;
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const mat = new THREE.SpriteMaterial({
+      map: tex,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.scale.set(0.56, 0.07, 1);
+    sprite.renderOrder = 1105;
+    group.add(sprite);
+    textures.push(tex);
+    materials.push(mat);
+    boneLabels.push({ bone, name, hex, canvas, tex, sprite, lastText: '' });
+  }
+
+  const worldPos = new THREE.Vector3();
+  const localPos = new THREE.Vector3();
+  const invRoot = new THREE.Matrix4();
+
+  const update = () => {
+    if (!group.visible) return;
+    objectRoot.updateMatrixWorld(true);
+    invRoot.copy(objectRoot.matrixWorld).invert();
+    for (const entry of boneLabels) {
+      entry.bone.getWorldPosition(worldPos);
+      localPos.copy(worldPos).applyMatrix4(invRoot);
+      const yOffset = entry.name === 'Head' ? 0.24 : entry.name.endsWith('Shoulder') ? 0.1 : 0.0;
+      entry.sprite.position.set(localPos.x, localPos.y + yOffset, localPos.z + 0.08);
+      const text = `${entry.name} (${worldPos.x.toFixed(2)},${worldPos.y.toFixed(2)},${worldPos.z.toFixed(2)})`;
+      if (text !== entry.lastText) {
+        drawLabelSprite(entry.canvas, text, entry.hex);
+        entry.tex.needsUpdate = true;
+        entry.lastText = text;
+      }
+    }
+  };
+
+  const dispose = () => {
+    for (const a of arrows) {
+      a.dispose();
+    }
+    for (const t of textures) t.dispose();
+    for (const m of materials) m.dispose();
+    group.removeFromParent();
+  };
+
+  return { group, update, dispose };
+}

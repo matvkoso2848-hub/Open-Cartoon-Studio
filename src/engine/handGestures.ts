@@ -127,10 +127,10 @@ export function buildHandGesturePoses(
     hand === 'left' ? ['Left'] : hand === 'right' ? ['Right'] : ['Left', 'Right'];
 
   for (const side of sides) {
-    // Left palm faces +X (curl around +Z brings (0,-1,0) -> (+1,0,0) inward!).
-    // Right palm faces -X (curl around -Z brings (0,-1,0) -> (-1,0,0) inward!).
-    const curlSign = side === 'Left' ? 1 : -1;
-    const spreadSign = side === 'Left' ? 1 : -1;
+    // Anatomical Left is at +X; palm faces -X (curl around -Z brings (0,-1,0) -> (-1,0,0) inward).
+    // Anatomical Right is at -X; palm faces +X (curl around +Z brings (0,-1,0) -> (+1,0,0) inward).
+    const curlSign = side === 'Left' ? -1 : 1;
+    const spreadSign = side === 'Left' ? -1 : 1;
 
     for (const finger of FINGER_NAMES) {
       const [c1, c2] = preset.fingers[finger];

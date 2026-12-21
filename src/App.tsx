@@ -123,6 +123,7 @@ export default function App() {
     kind: 'object',
   });
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('object');
+  const [coordAxesByObject, setCoordAxesByObject] = useState<Record<string, boolean>>({});
   const [liveBonePose, setLiveBonePose] = useState<BoneTransformData | null>(null);
 
   // Live A <-> B blend preview state
@@ -909,6 +910,14 @@ export default function App() {
       }),
     }));
     setHasUnsavedChanges(true);
+  }, []);
+
+  const handleToggleCoordAxes = useCallback((objectId: string) => {
+    setCoordAxesByObject((prev) => {
+      const nextVal = !prev[objectId];
+      controllerRef.current?.setCoordinateDiagnosticsVisible(objectId, nextVal);
+      return { ...prev, [objectId]: nextVal };
+    });
   }, []);
 
   const handleUpdateBonePose = useCallback(
@@ -2119,6 +2128,8 @@ export default function App() {
     selectedBonePose,
     onSelectBone: handleSelectBone,
     onToggleSkeleton: handleToggleSkeleton,
+    showCoordAxes: selectedObject ? Boolean(coordAxesByObject[selectedObject.id]) : false,
+    onToggleCoordAxes: handleToggleCoordAxes,
     onUpdateBonePose: handleUpdateBonePose,
     onResetBone: handleResetBone,
     onResetAllBones: handleResetAllBones,

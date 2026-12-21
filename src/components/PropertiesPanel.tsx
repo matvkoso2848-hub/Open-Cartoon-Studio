@@ -67,6 +67,8 @@ interface PropertiesPanelProps {
   selectedBonePose: BoneTransformData | null;
   onSelectBone: (boneName: string | null) => void;
   onToggleSkeleton: (objectId: string) => void;
+  showCoordAxes?: boolean;
+  onToggleCoordAxes?: (objectId: string) => void;
   onUpdateBonePose: (objectId: string, boneName: string, pose: BoneTransformData) => void;
   onResetBone: (objectId: string, boneName: string) => void;
   onResetAllBones: (objectId: string) => void;
@@ -274,6 +276,8 @@ export function PropertiesPanel({
   selectedBonePose,
   onSelectBone,
   onToggleSkeleton,
+  showCoordAxes,
+  onToggleCoordAxes,
   onUpdateBonePose,
   onResetBone,
   onResetAllBones,
@@ -440,6 +444,8 @@ export function PropertiesPanel({
           currentFrame={currentFrame}
           onSelectBone={onSelectBone}
           onToggleSkeleton={onToggleSkeleton}
+          showCoordAxes={showCoordAxes}
+          onToggleCoordAxes={onToggleCoordAxes}
           onUpdateBonePose={onUpdateBonePose}
           onResetBone={onResetBone}
           onResetAllBones={onResetAllBones}

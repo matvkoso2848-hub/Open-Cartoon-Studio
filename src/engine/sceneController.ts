@@ -27,9 +27,13 @@ import {
 } from './proceduralAssets';
 import { parseGltfBuffer } from './gltfManager';
 import {
+  AnatomyDiagnosticReport,
   BoneOverlayHandle,
+  CoordinateDiagnosticHandle,
   InspectedRig,
   createBoneOverlay,
+  createCoordinateDiagnosticOverlay,
+  getAnatomyDiagnosticReport,
   inspectSkeleton,
 } from './rigInspector';
 import { areProportionsEqual } from './characterProportions';
@@ -88,6 +92,7 @@ interface ManagedEntry {
   activeClipKey: string | null;
   rig: InspectedRig | null;
   boneOverlay: BoneOverlayHandle | null;
+  coordOverlay: CoordinateDiagnosticHandle | null;
   ikMarkers: Map<IKChainId, THREE.Mesh>;
   ikPoleMarkers: Map<IKChainId, THREE.Mesh>;
   gazeMarker?: THREE.Mesh;
@@ -706,6 +711,7 @@ export class SceneController {
     enforceArmTorsoClearance(entry.root, entry.rig);
     entry.root.updateMatrixWorld(true);
     entry.boneOverlay?.update();
+    entry.coordOverlay?.update();
     this.updateSelectionHelper();
   }
 
@@ -953,6 +959,7 @@ export class SceneController {
     this.syncEntryIKMarkers(entry);
     entry.root.updateMatrixWorld(true);
     entry.boneOverlay?.update();
+    entry.coordOverlay?.update();
   }
 
   private pickAtPointer(event: PointerEvent): void {
@@ -1082,6 +1089,10 @@ export class SceneController {
           entry.boneOverlay.dispose();
           entry.boneOverlay = null;
         }
+        if (entry.coordOverlay) {
+          entry.coordOverlay.dispose();
+          entry.coordOverlay = null;
+        }
         this.disposeEntryIKMarkers(entry);
         if (entry.mixer) {
           entry.mixer.stopAllAction();
@@ -1120,6 +1131,10 @@ export class SceneController {
           if (existing.boneOverlay) {
             existing.boneOverlay.dispose();
             existing.boneOverlay = null;
+          }
+          if (existing.coordOverlay) {
+            existing.coordOverlay.dispose();
+            existing.coordOverlay = null;
           }
           this.disposeEntryIKMarkers(existing);
           this.scene.remove(existing.root);
@@ -1298,10 +1313,14 @@ export class SceneController {
         : null;
 
     let boneOverlay: BoneOverlayHandle | null = null;
+    let coordOverlay: CoordinateDiagnosticHandle | null = null;
     if (rig) {
       boneOverlay = createBoneOverlay(objData.id, root, rig);
       boneOverlay.group.visible = Boolean(objData.showSkeleton);
       root.add(boneOverlay.group);
+      coordOverlay = createCoordinateDiagnosticOverlay(objData.id, root, rig);
+      coordOverlay.group.visible = false;
+      root.add(coordOverlay.group);
     }
 
     const entry: ManagedEntry = {
@@ -1313,6 +1332,7 @@ export class SceneController {
       activeClipKey: null,
       rig,
       boneOverlay,
+      coordOverlay,
       ikMarkers: new Map(),
       ikPoleMarkers: new Map(),
       lastAnimatedBonePoses: null,
@@ -1403,6 +1423,7 @@ export class SceneController {
         const t = clipDuration > 0 ? timeSeconds % clipDuration : 0;
         entry.mixer.setTime(t);
         entry.boneOverlay?.update();
+        entry.coordOverlay?.update();
         this.applyEntryFaceAndMorphs(
           entry,
           entry.lastAnimatedFacePose,
@@ -1429,6 +1450,7 @@ export class SceneController {
         if (entry.boneOverlay && entry.data.showSkeleton) {
           entry.boneOverlay.update();
         }
+        entry.coordOverlay?.update();
       }
     });
 
@@ -1545,6 +1567,20 @@ export class SceneController {
     return diagnoseArmTorsoClearance(entry.root, entry.rig, entry.lastPoseSource ?? 'unknown');
   }
 
+  public getAnatomyReport(objectId: string): AnatomyDiagnosticReport | null {
+    const entry = this.entries.get(objectId);
+    if (!entry || !entry.rig) return null;
+    return getAnatomyDiagnosticReport(entry.root, entry.rig);
+  }
+
+  public setCoordinateDiagnosticsVisible(objectId: string, visible: boolean): void {
+    const entry = this.entries.get(objectId);
+    if (!entry || !entry.coordOverlay) return;
+    entry.coordOverlay.group.visible = visible;
+    if (visible) entry.coordOverlay.update();
+    this.requestRender();
+  }
+
   public setSelectedObject(objectId: string | null): void {
     if (this.selectedId !== objectId) {
       // Clear highlight on previous object's skeleton overlay
@@ -1618,6 +1654,7 @@ export class SceneController {
     }
     entry.root.updateMatrixWorld(true);
     entry.boneOverlay?.update();
+    entry.coordOverlay?.update();
     this.updateSelectionHelper();
     this.requestRender();
   }
@@ -1890,6 +1927,10 @@ export class SceneController {
       if (entry.boneOverlay) {
         entry.boneOverlay.dispose();
         entry.boneOverlay = null;
+      }
+      if (entry.coordOverlay) {
+        entry.coordOverlay.dispose();
+        entry.coordOverlay = null;
       }
       this.disposeEntryIKMarkers(entry);
       if (entry.mixer) entry.mixer.stopAllAction();

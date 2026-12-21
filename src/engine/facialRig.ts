@@ -1045,17 +1045,17 @@ export function applyFacePoseToHumanoid(root: THREE.Object3D, rawFace: FacePoseD
     const raise = clamp(face.browLeftRaise, -1, 1);
     const tilt = clamp(face.browLeftTilt, -1, 1);
     const fx = clamp(face.browLeftX ?? 0, -1, 1);
-    leftBrow.position.x = -0.086 - fx * 0.015;
+    leftBrow.position.x = 0.086 + fx * 0.015;
     leftBrow.position.y = 0.236 + raise * 0.032;
-    leftBrow.rotation.z = -tilt * 0.42;
+    leftBrow.rotation.z = tilt * 0.42;
   }
   if (rightBrow) {
     const raise = clamp(face.browRightRaise, -1, 1);
     const tilt = clamp(face.browRightTilt, -1, 1);
     const fx = clamp(face.browRightX ?? 0, -1, 1);
-    rightBrow.position.x = 0.086 + fx * 0.015;
+    rightBrow.position.x = -0.086 - fx * 0.015;
     rightBrow.position.y = 0.236 + raise * 0.032;
-    rightBrow.rotation.z = tilt * 0.42;
+    rightBrow.rotation.z = -tilt * 0.42;
   }
 
   // 3) Jaw hinge, teeth & tongue (revealed smoothly only when mouth/jaw opens)
@@ -1129,14 +1129,14 @@ export function applyFacePoseToHumanoid(root: THREE.Object3D, rawFace: FacePoseD
   const cornerX = 0.056 * lipScaleX * (1 + Math.max(0, smile) * 0.14 - pucker * 0.25);
   if (leftCorner) {
     leftCorner.position.set(
-      -cornerX,
+      cornerX,
       0.058 + smile * 0.018 + cornerL * 0.02 - jawOpen * 0.01,
       0.19 - Math.max(0, smile) * 0.009 + pucker * 0.008,
     );
   }
   if (rightCorner) {
     rightCorner.position.set(
-      cornerX,
+      -cornerX,
       0.058 + smile * 0.018 + cornerR * 0.02 - jawOpen * 0.01,
       0.19 - Math.max(0, smile) * 0.009 + pucker * 0.008,
     );

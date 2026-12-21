@@ -36,6 +36,8 @@ interface RigPanelProps {
   currentFrame: number;
   onSelectBone: (boneName: string | null) => void;
   onToggleSkeleton: (objectId: string) => void;
+  showCoordAxes?: boolean;
+  onToggleCoordAxes?: (objectId: string) => void;
   onUpdateBonePose: (objectId: string, boneName: string, pose: BoneTransformData) => void;
   onResetBone: (objectId: string, boneName: string) => void;
   onResetAllBones: (objectId: string) => void;
@@ -66,6 +68,8 @@ export function RigPanel({
   currentFrame,
   onSelectBone,
   onToggleSkeleton,
+  showCoordAxes = false,
+  onToggleCoordAxes,
   onUpdateBonePose,
   onResetBone,
   onResetAllBones,
@@ -220,6 +224,22 @@ export function RigPanel({
             {showSkel ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
             <span>{showSkel ? 'Bones On' : 'Bones Off'}</span>
           </button>
+
+          {onToggleCoordAxes && (
+            <button
+              type="button"
+              onClick={() => onToggleCoordAxes(selectedObject.id)}
+              aria-pressed={showCoordAxes}
+              title="Toggle anatomical coordinate arrows (+Z front, +X left, -X right, +Y up) and bone labels"
+              className={`inline-flex h-9 items-center justify-center rounded border px-2.5 text-xs font-medium transition-colors md:h-8 ${
+                showCoordAxes
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                  : 'border-[#323947] bg-[#222732] text-[#c5cbd6] hover:text-white'
+              }`}
+            >
+              <span>{showCoordAxes ? 'Axes On' : 'Axes'}</span>
+            </button>
+          )}
 
           <button
             type="button"

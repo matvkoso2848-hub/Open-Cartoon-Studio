@@ -415,16 +415,51 @@ function sanitizeCustomFaceClips(raw: unknown): FacialClipAsset[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
+function swapHumanoidSideBoneKeys(
+  poses: Record<string, StudioProject['objects'][number]['bonePoses'] extends Record<string, infer V> | undefined ? V : never> | undefined,
+): typeof poses {
+  if (!poses) return poses;
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(poses)) {
+    let nextKey = k;
+    if (k.startsWith('Left')) nextKey = 'Right' + k.slice(4);
+    else if (k.startsWith('Right')) nextKey = 'Left' + k.slice(5);
+    out[nextKey] = v;
+  }
+  return out;
+}
+
+function swapHumanoidIKChainKeys(
+  ikTargets: StudioProject['objects'][number]['ikTargets'],
+): StudioProject['objects'][number]['ikTargets'] {
+  if (!ikTargets) return ikTargets;
+  const out: NonNullable<StudioProject['objects'][number]['ikTargets']> = {};
+  for (const [k, v] of Object.entries(ikTargets)) {
+    let nextKey = k;
+    if (k === 'leftArm') nextKey = 'rightArm';
+    else if (k === 'rightArm') nextKey = 'leftArm';
+    else if (k === 'leftLeg') nextKey = 'rightLeg';
+    else if (k === 'rightLeg') nextKey = 'leftLeg';
+    (out as Record<string, unknown>)[nextKey] = v;
+  }
+  return out;
+}
+
 /**
- * Validates and migrates any saved or imported StudioProject (V1/V2/V3 -> V4 compatible).
+ * Validates and migrates any saved or imported StudioProject (V1-V5 -> V6 compatible).
+ * Projects with schemaVersion < 6 have procedural humanoid Left/Right bone & IK keys swapped
+ * so existing physical poses stay identical under the corrected +X=Left / -X=Right convention.
+ * Imported GLTF characters are never modified.
  */
 export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioProject {
   const safeObjects: StudioProject['objects'] = [];
   const seenIds = new Set<string>();
+  const humanoidIds = new Set<string>();
   const sourceVersion =
     typeof candidate.schemaVersion === 'number' && Number.isFinite(candidate.schemaVersion)
       ? candidate.schemaVersion
       : 1;
+  const needsAnatomyMigration = sourceVersion < 6;
 
   for (const rawObj of Array.isArray(candidate.objects) ? candidate.objects : []) {
     if (!rawObj || typeof rawObj !== 'object') continue;
@@ -441,8 +476,16 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
         ? (o.kind as StudioProject['objects'][number]['kind'])
         : 'box';
 
-    const bonePoses = sanitizeBonePoses(o.bonePoses);
-    const ikTargets = sanitizeIKTargets(o.ikTargets);
+    if (kind === 'humanoid') humanoidIds.add(id);
+
+    const rawBonePoses = sanitizeBonePoses(o.bonePoses);
+    const rawIKTargets = sanitizeIKTargets(o.ikTargets);
+    const bonePoses = needsAnatomyMigration && kind === 'humanoid'
+      ? swapHumanoidSideBoneKeys(rawBonePoses)
+      : rawBonePoses;
+    const ikTargets = needsAnatomyMigration && kind === 'humanoid'
+      ? swapHumanoidIKChainKeys(rawIKTargets)
+      : rawIKTargets;
     const facePose = o.facePose ? sanitizeFacePose(o.facePose) : undefined;
     const morphWeights = sanitizeMorphWeights(o.morphWeights);
     const clipLayers = sanitizeClipLayers(o.clipLayers);
@@ -499,7 +542,10 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
           typeof rawKf.interpolation === 'string' && VALID_INTERP.has(rawKf.interpolation)
             ? (rawKf.interpolation as StudioProject['timeline']['defaultInterpolation'])
             : 'smooth';
-        const bonePoses = sanitizeBonePoses(rawKf.bonePoses, rawKf.rigPose);
+        const rawKfBonePoses = sanitizeBonePoses(rawKf.bonePoses, rawKf.rigPose);
+        const bonePoses = needsAnatomyMigration && humanoidIds.has(trackKey)
+          ? swapHumanoidSideBoneKeys(rawKfBonePoses)
+          : rawKfBonePoses;
         if (bonePoses) {
           trackHasBones = true;
         }

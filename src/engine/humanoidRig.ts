@@ -19,7 +19,7 @@ export interface IKChainDefinition {
   defaultPole: Vec3;
   /** Default resting target in character root local space (computed or seeded at rest) */
   defaultTarget: Vec3;
-  /** Side sign for slight anatomical hints (-1 left, +1 right) */
+  /** Side sign for anatomical side (+1 left at +X, -1 right at -X) */
   side: -1 | 1;
 }
 
@@ -30,9 +30,9 @@ export const HUMANOID_IK_CHAINS: Record<IKChainId, IKChainDefinition> = {
     upperBone: 'LeftUpperArm',
     lowerBone: 'LeftForearm',
     endBone: 'LeftHand',
-    defaultPole: { x: -0.75, y: 1.1, z: -0.45 },
-    defaultTarget: { x: -0.52, y: 0.78, z: 0.12 },
-    side: -1,
+    defaultPole: { x: 0.75, y: 1.1, z: -0.45 },
+    defaultTarget: { x: 0.52, y: 0.78, z: 0.12 },
+    side: 1,
   },
   rightArm: {
     id: 'rightArm',
@@ -40,9 +40,9 @@ export const HUMANOID_IK_CHAINS: Record<IKChainId, IKChainDefinition> = {
     upperBone: 'RightUpperArm',
     lowerBone: 'RightForearm',
     endBone: 'RightHand',
-    defaultPole: { x: 0.75, y: 1.1, z: -0.45 },
-    defaultTarget: { x: 0.52, y: 0.78, z: 0.12 },
-    side: 1,
+    defaultPole: { x: -0.75, y: 1.1, z: -0.45 },
+    defaultTarget: { x: -0.52, y: 0.78, z: 0.12 },
+    side: -1,
   },
   leftLeg: {
     id: 'leftLeg',
@@ -50,9 +50,9 @@ export const HUMANOID_IK_CHAINS: Record<IKChainId, IKChainDefinition> = {
     upperBone: 'LeftUpperLeg',
     lowerBone: 'LeftLowerLeg',
     endBone: 'LeftFoot',
-    defaultPole: { x: -0.17, y: 0.45, z: 0.9 },
-    defaultTarget: { x: -0.17, y: 0.08, z: 0.0 },
-    side: -1,
+    defaultPole: { x: 0.17, y: 0.45, z: 0.9 },
+    defaultTarget: { x: 0.17, y: 0.08, z: 0.0 },
+    side: 1,
   },
   rightLeg: {
     id: 'rightLeg',
@@ -60,9 +60,9 @@ export const HUMANOID_IK_CHAINS: Record<IKChainId, IKChainDefinition> = {
     upperBone: 'RightUpperLeg',
     lowerBone: 'RightLowerLeg',
     endBone: 'RightFoot',
-    defaultPole: { x: 0.17, y: 0.45, z: 0.9 },
-    defaultTarget: { x: 0.17, y: 0.08, z: 0.0 },
-    side: 1,
+    defaultPole: { x: -0.17, y: 0.45, z: 0.9 },
+    defaultTarget: { x: -0.17, y: 0.08, z: 0.0 },
+    side: -1,
   },
 };
 
@@ -748,8 +748,8 @@ function createMorphableLipGeometry(isUpper: boolean): THREE.BufferGeometry {
     const nx = Math.min(1, Math.abs(x) / 0.058);
     const centerMask = 1 - nx * nx;
     const cornerMask = nx * nx;
-    const leftMask = x < 0 ? Math.min(1, (-x / 0.056) * 1.15) : 0;
-    const rightMask = x > 0 ? Math.min(1, (x / 0.056) * 1.15) : 0;
+    const leftMask = x > 0 ? Math.min(1, (x / 0.056) * 1.15) : 0;
+    const rightMask = x < 0 ? Math.min(1, (-x / 0.056) * 1.15) : 0;
     const sign = isUpper ? 1 : -1;
 
     smileArr[i * 3] = x * 1.18;
@@ -772,11 +772,11 @@ function createMorphableLipGeometry(isUpper: boolean): THREE.BufferGeometry {
     puckerArr[i * 3 + 1] = y + sign * centerMask * 0.009;
     puckerArr[i * 3 + 2] = z + centerMask * 0.02;
 
-    cornerLeftArr[i * 3] = x - leftMask * 0.006;
+    cornerLeftArr[i * 3] = x + leftMask * 0.006;
     cornerLeftArr[i * 3 + 1] = y + leftMask * leftMask * 0.024;
     cornerLeftArr[i * 3 + 2] = z - leftMask * 0.005;
 
-    cornerRightArr[i * 3] = x + rightMask * 0.006;
+    cornerRightArr[i * 3] = x - rightMask * 0.006;
     cornerRightArr[i * 3 + 1] = y + rightMask * rightMask * 0.024;
     cornerRightArr[i * 3 + 2] = z - rightMask * 0.005;
 
@@ -1075,7 +1075,7 @@ export function createRiggedSampleHumanoid(
   const upperLashGeo = createTaperedLashArcGeometry(EYE_RADIUS + 0.0044);
 
   for (const side of [-1, 1] as const) {
-    const label = side < 0 ? 'Left' : 'Right';
+    const label = side > 0 ? 'Left' : 'Right';
     const eyeCenter: [number, number, number] = [side * EYE_POS_X, EYE_POS_Y, EYE_POS_Z];
 
     const eyePivot = new THREE.Group();
@@ -1172,7 +1172,7 @@ export function createRiggedSampleHumanoid(
   lowerLipMesh.morphTargetInfluences = new Array(LIP_MORPH_NAMES.length).fill(0);
 
   for (const side of [-1, 1] as const) {
-    const label = side < 0 ? 'Left' : 'Right';
+    const label = side > 0 ? 'Left' : 'Right';
     addMesh(
       headVisual,
       new THREE.SphereGeometry(0.0065, 10, 8),
@@ -1224,7 +1224,7 @@ export function createRiggedSampleHumanoid(
       0.012,
     ),
     hairMat,
-    'Hair Bang Left',
+    'Hair Bang Right',
     [0, 0, 0],
   );
   addMesh(
@@ -1239,7 +1239,7 @@ export function createRiggedSampleHumanoid(
       0.012,
     ),
     hairMat,
-    'Hair Bang Right',
+    'Hair Bang Left',
     [0, 0, 0],
   );
   addMesh(
@@ -1258,7 +1258,7 @@ export function createRiggedSampleHumanoid(
     [0, 0, 0],
   );
   for (const side of [-1, 1] as const) {
-    const label = side < 0 ? 'Left' : 'Right';
+    const label = side > 0 ? 'Left' : 'Right';
     addMesh(
       hairTuftGroup,
       createHairLockGeometry(
@@ -1329,7 +1329,7 @@ export function createRiggedSampleHumanoid(
   }> = [];
 
   for (const side of [-1, 1] as const) {
-    const label = side < 0 ? 'Left' : 'Right';
+    const label = side > 0 ? 'Left' : 'Right';
     const shoulder = registerBone(makeBone(`${label}Shoulder`, side * 0.185 * shW, 0.172 * torsoH, 0));
     chest.add(shoulder);
 
@@ -1373,7 +1373,7 @@ export function createRiggedSampleHumanoid(
   }> = [];
 
   for (const side of [-1, 1] as const) {
-    const label = side < 0 ? 'Left' : 'Right';
+    const label = side > 0 ? 'Left' : 'Right';
     const upperLeg = registerBone(makeBone(`${label}UpperLeg`, side * 0.16 * hiW, -0.04, 0));
     hips.add(upperLeg);
 

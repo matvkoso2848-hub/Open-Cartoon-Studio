@@ -466,9 +466,9 @@ export function createId(prefix = 'obj'): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-export const CURRENT_SCHEMA_VERSION = 5;
+export const CURRENT_SCHEMA_VERSION = 6;
 
-/** Builds a clean default starter project (schemaVersion 5) with the skinned 40-bone humanoid character and starter wave + motion keyframes. */
+/** Builds a clean default starter project (schemaVersion 6) with the skinned 40-bone humanoid character (+X left, -X right, +Z front) and natural right-arm wave keyframes. */
 export function createDefaultProject(): StudioProject {
   const now = new Date().toISOString();
   const humanoidId = 'char_demo_humanoid';
@@ -528,9 +528,10 @@ export function createDefaultProject(): StudioProject {
             },
             bonePoses: {
               Spine: { rotation: { x: 0, y: 0, z: 0 } },
-              Head: { rotation: { x: 0, y: -8, z: 0 } },
-              RightUpperArm: { rotation: { x: 0, y: 0, z: -12 } },
+              Head: { rotation: { x: 0, y: -6, z: 0 } },
+              RightUpperArm: { rotation: { x: 2, y: 0, z: -14 } },
               RightForearm: { rotation: { x: -12, y: 0, z: 0 } },
+              RightHand: { rotation: { x: 0, y: 0, z: 0 } },
             },
           },
           {
@@ -538,14 +539,15 @@ export function createDefaultProject(): StudioProject {
             interpolation: 'smooth',
             transform: {
               position: { x: 0, y: 0, z: 0 },
-              rotation: { x: 0, y: 8, z: 0 },
+              rotation: { x: 0, y: -8, z: 0 },
               scale: { x: 1, y: 1, z: 1 },
             },
             bonePoses: {
-              Spine: { rotation: { x: 0, y: 8, z: -3 } },
-              Head: { rotation: { x: -4, y: 12, z: 3 } },
-              RightUpperArm: { rotation: { x: -20, y: 0, z: -135 } },
-              RightForearm: { rotation: { x: -15, y: 0, z: -28 } },
+              Spine: { rotation: { x: 0, y: -3, z: 2 } },
+              Head: { rotation: { x: -2, y: -4, z: -4 } },
+              RightUpperArm: { rotation: { x: -78, y: -12, z: -70 } },
+              RightForearm: { rotation: { x: -86, y: 0, z: 0 } },
+              RightHand: { rotation: { x: 20, y: 0, z: 0 } },
             },
           },
           {
@@ -553,14 +555,15 @@ export function createDefaultProject(): StudioProject {
             interpolation: 'smooth',
             transform: {
               position: { x: 0, y: 0, z: 0 },
-              rotation: { x: 0, y: 8, z: 0 },
+              rotation: { x: 0, y: -8, z: 0 },
               scale: { x: 1, y: 1, z: 1 },
             },
             bonePoses: {
-              Spine: { rotation: { x: 0, y: 8, z: -3 } },
-              Head: { rotation: { x: -2, y: 16, z: -2 } },
-              RightUpperArm: { rotation: { x: -20, y: 0, z: -135 } },
-              RightForearm: { rotation: { x: -15, y: 0, z: 22 } },
+              Spine: { rotation: { x: 0, y: -4, z: 1 } },
+              Head: { rotation: { x: -2, y: -5, z: -1 } },
+              RightUpperArm: { rotation: { x: -78, y: -12, z: -62 } },
+              RightForearm: { rotation: { x: -86, y: 0, z: 0 } },
+              RightHand: { rotation: { x: -16, y: 0, z: 0 } },
             },
           },
           {
@@ -573,9 +576,10 @@ export function createDefaultProject(): StudioProject {
             },
             bonePoses: {
               Spine: { rotation: { x: 0, y: 0, z: 0 } },
-              Head: { rotation: { x: 0, y: -8, z: 0 } },
-              RightUpperArm: { rotation: { x: 0, y: 0, z: -12 } },
+              Head: { rotation: { x: 0, y: -6, z: 0 } },
+              RightUpperArm: { rotation: { x: 2, y: 0, z: -14 } },
               RightForearm: { rotation: { x: -12, y: 0, z: 0 } },
+              RightHand: { rotation: { x: 0, y: 0, z: 0 } },
             },
           },
         ],
