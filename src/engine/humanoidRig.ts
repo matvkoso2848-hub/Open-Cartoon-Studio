@@ -101,7 +101,9 @@ function makeBone(name: string, x: number, y: number, z: number): THREE.Bone {
 }
 
 function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(1e-6, edge1 - edge0)));
+  const span = edge1 - edge0;
+  if (Math.abs(span) < 1e-6) return x >= edge0 ? 1 : 0;
+  const t = Math.max(0, Math.min(1, (x - edge0) / span));
   return t * t * (3 - 2 * t);
 }
 
@@ -174,41 +176,34 @@ const LOWER_LID_REST_ROT_X = 0.52;
  * pupil, and dual catchlights stay crisp & perfectly circular with zero z-fighting.
  * Mount on a SphereGeometry rotated `rotation.y = -Math.PI / 2` so +X faces +Z.
  */
-function createEyeballTexture(): THREE.CanvasTexture | null {
-  if (typeof document === 'undefined') return null;
+function createEyeballTexture(): THREE.DataTexture {
   const w = 512;
   const h = 256;
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-
-  const img = ctx.createImageData(w, h);
-  const data = img.data;
+  const data = new Uint8Array(w * h * 4);
 
   // Angular radii (radians from front gaze axis)
   const irisR = 0.50;
-  const limbalInner = 0.43;
-  const pupilR = 0.22;
+  const limbalInner = 0.42;
+  const pupilR = 0.23;
 
-  // Catchlight centers in local eye-tangent plane (top-left primary, bottom-right subtle)
+  // Catchlight centers in local eye-tangent plane (upper-left & subtle lower-right)
   const c1x = 0.14;
   const c1y = 0.15;
-  const c1r = 0.088;
+  const c1r = 0.082;
   const c2x = -0.11;
   const c2y = -0.14;
-  const c2r = 0.04;
+  const c2r = 0.038;
 
   for (let py = 0; py < h; py++) {
-    const v = 1 - (py + 0.5) / h; // 0 = bottom pole, 1 = top pole
+    // DataTexture row 0 corresponds to UV v=0 (bottom pole, dirY=-1); row h-1 is v=1 (top pole, dirY=+1)
+    const v = (py + 0.5) / h;
     const theta = (1 - v) * Math.PI;
     const sinT = Math.sin(theta);
     const dirY = Math.cos(theta);
 
     for (let px = 0; px < w; px++) {
       const u = (px + 0.5) / w;
-      const phi = (u - 0.5) * Math.PI * 2; // 0 at u=0.5 -> +X in SphereGeometry
+      const phi = (u - 0.5) * Math.PI * 2; // 0 at u=0.5 -> +X in SphereGeometry -> +Z after rotY(-π/2)
       const cosPhi = Math.cos(phi);
       const dirX = Math.sin(phi) * sinT;
       const dirZ = cosPhi * sinT; // +1 at exact center (u=0.5, v=0.5)
@@ -235,19 +230,19 @@ function createEyeballTexture(): THREE.CanvasTexture | null {
       const normR = ang / irisR;
 
       // Rich cartoon cerulean-teal gradient with brighter lower arc
-      const lowerGlow = smoothstep(0.05, -0.35, dirY) * smoothstep(0.35, 0.85, normR) * 0.42;
-      const upperShade = smoothstep(0.0, 0.45, dirY) * 0.28;
+      const lowerGlow = smoothstep(0.05, -0.35, dirY) * smoothstep(0.35, 0.85, normR) * 0.48;
+      const upperShade = smoothstep(0.0, 0.45, dirY) * 0.26;
 
-      let rr = 48 + fiber * 8 + lowerGlow * 75 - upperShade * 28;
-      let gg = 136 + fiber * 14 + lowerGlow * 78 - upperShade * 48;
-      let bb = 178 + fiber * 16 + lowerGlow * 56 - upperShade * 42;
+      let rr = 34 + fiber * 8 + lowerGlow * 72 - upperShade * 24;
+      let gg = 132 + fiber * 16 + lowerGlow * 82 - upperShade * 44;
+      let bb = 186 + fiber * 18 + lowerGlow * 54 - upperShade * 38;
 
       // Dark limbal border framing the iris naturally
       if (normR > limbalInner / irisR) {
         const lt = smoothstep(limbalInner / irisR, 0.96, normR);
-        rr = rr * (1 - lt) + 18 * lt;
-        gg = gg * (1 - lt) + 46 * lt;
-        bb = bb * (1 - lt) + 72 * lt;
+        rr = rr * (1 - lt) + 14 * lt;
+        gg = gg * (1 - lt) + 38 * lt;
+        bb = bb * (1 - lt) + 64 * lt;
       }
 
       // Soft inner shadow around pupil
@@ -258,9 +253,9 @@ function createEyeballTexture(): THREE.CanvasTexture | null {
 
       // Crisp dark pupil
       const pBlend = smoothstep(pupilR + 0.014, pupilR - 0.012, ang);
-      rr = rr * (1 - pBlend) + 14 * pBlend;
-      gg = gg * (1 - pBlend) + 19 * pBlend;
-      bb = bb * (1 - pBlend) + 27 * pBlend;
+      rr = rr * (1 - pBlend) + 10 * pBlend;
+      gg = gg * (1 - pBlend) + 14 * pBlend;
+      bb = bb * (1 - pBlend) + 22 * pBlend;
 
       // Anti-aliased soft transition from iris outer ring into sclera
       const sclBlend = smoothstep(irisR - 0.016, irisR + 0.016, ang);
@@ -289,10 +284,14 @@ function createEyeballTexture(): THREE.CanvasTexture | null {
     }
   }
 
-  ctx.putImageData(img, 0, 0);
-  const tex = new THREE.CanvasTexture(canvas);
+  const tex = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.flipY = false;
   tex.needsUpdate = true;
   return tex;
 }
@@ -934,12 +933,12 @@ export function createRiggedSampleHumanoid(
 
   const eyeballTex = createEyeballTexture();
   const eyeMat = new THREE.MeshPhysicalMaterial({
-    color: eyeballTex ? '#ffffff' : '#f8f5f1',
-    ...(eyeballTex ? { map: eyeballTex } : {}),
-    roughness: 0.12,
+    color: '#ffffff',
+    map: eyeballTex,
+    roughness: 0.18,
     metalness: 0.0,
-    clearcoat: 0.85,
-    clearcoatRoughness: 0.1,
+    clearcoat: 0.45,
+    clearcoatRoughness: 0.14,
   });
 
   const lipMat = new THREE.MeshStandardMaterial({

@@ -238,7 +238,8 @@ function evalGradient(
   const gx = f1 - f2 - f3 + f4;
   const gy = -f1 - f2 + f3 + f4;
   const gz = -f1 + f2 - f3 + f4;
-  return [gx, gy, gz];
+  const inv = 1 / (4 * k);
+  return [gx * inv, gy * inv, gz * inv];
 }
 
 // 12 edges of a unit cube matching corner index bitmask (x + 2*y + 4*z)
@@ -550,9 +551,9 @@ export function extractSurfaceNetsMesh(opts: SurfaceNetsOptions): THREE.BufferGe
     }
   }
 
-  // 7) Newton projection onto the exact analytical SDF zero-isosurface f(p) = 0
+  // 7) Safe guarded Newton projection onto the analytical SDF zero-isosurface f(p) = 0
   const eps = Math.max(0.0008, cellSize * 0.14);
-  const maxStep = cellSize * 0.48;
+  const maxStep = cellSize * 0.4;
   for (let pass = 0; pass < projectIterations; pass++) {
     for (let i = 0; i < vertCount; i++) {
       const i3 = i * 3;
@@ -560,14 +561,39 @@ export function extractSurfaceNetsMesh(opts: SurfaceNetsOptions): THREE.BufferGe
       const y = posArr[i3 + 1];
       const z = posArr[i3 + 2];
       const d = sdf(x, y, z);
+      const absD = Math.abs(d);
+      if (!Number.isFinite(d) || absD < 1e-5) continue;
       const [gx, gy, gz] = evalGradient(sdf, x, y, z, eps);
-      const gLenSq = gx * gx + gy * gy + gz * gz;
-      if (gLenSq < 1e-10) continue;
-      const step = Math.max(-maxStep, Math.min(maxStep, d / Math.sqrt(gLenSq)));
-      const invLen = 1 / Math.sqrt(gLenSq);
-      posArr[i3] = x - gx * invLen * step;
-      posArr[i3 + 1] = y - gy * invLen * step;
-      posArr[i3 + 2] = z - gz * invLen * step;
+      const gLen = Math.hypot(gx, gy, gz);
+      // Reject degenerate or wildly non-unit SDF gradients (e.g., sharp boolean cusps)
+      if (!Number.isFinite(gLen) || gLen < 0.25 || gLen > 4.0) continue;
+      const invLen = 1 / gLen;
+      const nx = gx * invLen;
+      const ny = gy * invLen;
+      const nz = gz * invLen;
+      const rawStep = Math.max(-maxStep, Math.min(maxStep, d * invLen));
+
+      // Backtracking line search: only accept a move that strictly reduces |sdf(p)|
+      const c1x = x - nx * rawStep;
+      const c1y = y - ny * rawStep;
+      const c1z = z - nz * rawStep;
+      const d1 = sdf(c1x, c1y, c1z);
+      if (Number.isFinite(d1) && Math.abs(d1) < absD) {
+        posArr[i3] = c1x;
+        posArr[i3 + 1] = c1y;
+        posArr[i3 + 2] = c1z;
+        continue;
+      }
+      const halfStep = rawStep * 0.5;
+      const c2x = x - nx * halfStep;
+      const c2y = y - ny * halfStep;
+      const c2z = z - nz * halfStep;
+      const d2 = sdf(c2x, c2y, c2z);
+      if (Number.isFinite(d2) && Math.abs(d2) < absD) {
+        posArr[i3] = c2x;
+        posArr[i3 + 1] = c2y;
+        posArr[i3 + 2] = c2z;
+      }
     }
   }
 

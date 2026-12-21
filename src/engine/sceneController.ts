@@ -33,7 +33,13 @@ import {
   inspectSkeleton,
 } from './rigInspector';
 import { areProportionsEqual } from './characterProportions';
-import { getChainEndLocalPosition, solveChainOnRig } from './ikSolver';
+import {
+  ArmClearanceReport,
+  diagnoseArmTorsoClearance,
+  enforceArmTorsoClearance,
+  getChainEndLocalPosition,
+  solveChainOnRig,
+} from './ikSolver';
 import { HUMANOID_IK_CHAINS } from './humanoidRig';
 import {
   applyFacePoseToHumanoid,
@@ -88,6 +94,7 @@ interface ManagedEntry {
   /** Last animated bone poses applied from the timeline so manual pose refreshes remain consistent */
   lastAnimatedBonePoses: Record<string, BoneTransformData> | null;
   lastAnimatedFacePose: FacePoseData | null;
+  lastPoseSource?: 'rest' | 'manual' | 'ik' | 'clip';
   lastAnimatedMorphWeights: Record<string, number> | null;
 }
 
@@ -694,7 +701,9 @@ export class SceneController {
         [chainId]: nextCfg,
       },
     };
+    entry.lastPoseSource = 'ik';
     solveChainOnRig(entry.root, entry.rig, chainId, nextCfg);
+    enforceArmTorsoClearance(entry.root, entry.rig);
     entry.root.updateMatrixWorld(true);
     entry.boneOverlay?.update();
     this.updateSelectionHelper();
@@ -896,31 +905,44 @@ export class SceneController {
     }
 
     this.resetEntryBonesToRest(entry);
+    let poseSource: 'rest' | 'manual' | 'ik' | 'clip' = 'rest';
 
     // 1. Base manual resting pose
-    if (entry.data.bonePoses) {
+    if (entry.data.bonePoses && Object.keys(entry.data.bonePoses).length > 0) {
       for (const [boneName, pose] of Object.entries(entry.data.bonePoses)) {
         this.applySingleBonePose(entry, boneName, pose);
       }
+      poseSource = 'manual';
     }
 
     // 2. Analytical 2-bone IK targets (procedural humanoid only)
     if (entry.rig.info.kind === 'humanoid_procedural' && entry.data.ikTargets) {
       entry.root.updateMatrixWorld(true);
+      let anyIK = false;
       for (const [chainId, cfg] of Object.entries(entry.data.ikTargets) as Array<
         [IKChainId, IKTargetData | undefined]
       >) {
         if (cfg?.enabled) {
           solveChainOnRig(entry.root, entry.rig, chainId, cfg);
+          anyIK = true;
         }
       }
+      if (anyIK) poseSource = 'ik';
     }
 
     // 3. Timeline / blended clip bone poses override base/IK pose
-    if (animatedOverride) {
+    if (animatedOverride && Object.keys(animatedOverride).length > 0) {
       for (const [boneName, pose] of Object.entries(animatedOverride)) {
         this.applySingleBonePose(entry, boneName, pose);
       }
+      poseSource = 'clip';
+    }
+
+    // 4. Final collision-aware arm constraint after manual/IK/clip evaluation
+    // Guarantees hands and forearms remain outside the live torso across all presets
+    entry.lastPoseSource = poseSource;
+    if (entry.rig.info.kind === 'humanoid_procedural') {
+      enforceArmTorsoClearance(entry.root, entry.rig);
     }
 
     this.applyEntryFaceAndMorphs(
@@ -1508,11 +1530,19 @@ export class SceneController {
   ): Record<string, BoneTransformData> | null {
     const entry = this.entries.get(objectId);
     if (!entry || !entry.rig || entry.rig.info.kind !== 'humanoid_procedural') return null;
+    entry.lastPoseSource = 'ik';
     const solved = solveChainOnRig(entry.root, entry.rig, chainId, ikData);
+    enforceArmTorsoClearance(entry.root, entry.rig);
     entry.root.updateMatrixWorld(true);
     entry.boneOverlay?.update();
     this.requestRender();
     return solved;
+  }
+
+  public diagnoseArmTorso(objectId: string): ArmClearanceReport[] | null {
+    const entry = this.entries.get(objectId);
+    if (!entry || !entry.rig || entry.rig.info.kind !== 'humanoid_procedural') return null;
+    return diagnoseArmTorsoClearance(entry.root, entry.rig, entry.lastPoseSource ?? 'unknown');
   }
 
   public setSelectedObject(objectId: string | null): void {
@@ -1581,7 +1611,11 @@ export class SceneController {
   ): void {
     const entry = this.entries.get(objectId);
     if (!entry || !entry.rig) return;
+    entry.lastPoseSource = 'manual';
     this.applySingleBonePose(entry, boneName, pose);
+    if (entry.rig.info.kind === 'humanoid_procedural') {
+      enforceArmTorsoClearance(entry.root, entry.rig);
+    }
     entry.root.updateMatrixWorld(true);
     entry.boneOverlay?.update();
     this.updateSelectionHelper();

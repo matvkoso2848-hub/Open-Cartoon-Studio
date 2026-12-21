@@ -229,12 +229,17 @@ export function blendTwoEvaluatedPoses(
   const t = Math.max(0, Math.min(1, alpha));
   const boneNames = new Set([...Object.keys(a.bonePoses), ...Object.keys(b.bonePoses)]);
   const bonePoses: Record<string, BoneTransformData> = {};
-  const zeroPose: BoneTransformData = { rotation: { x: 0, y: 0, z: 0 } };
 
   for (const boneName of boneNames) {
-    const pA = a.bonePoses[boneName] ?? zeroPose;
-    const pB = b.bonePoses[boneName] ?? zeroPose;
-    bonePoses[boneName] = interpolateBoneTransforms(pA, pB, t, 'linear');
+    const pA = a.bonePoses[boneName];
+    const pB = b.bonePoses[boneName];
+    if (pA && pB) {
+      bonePoses[boneName] = interpolateBoneTransforms(pA, pB, t, 'linear');
+    } else if (pA) {
+      bonePoses[boneName] = pA;
+    } else if (pB) {
+      bonePoses[boneName] = pB;
+    }
   }
 
   const rootOffsetPos = lerpVec3(a.rootOffsetPos, b.rootOffsetPos, t);
