@@ -5,6 +5,7 @@ import {
   AnimationClipInstance,
   BoneTransformData,
   CameraPreset,
+  CharacterPhysicsSettings,
   CharacterProportions,
   FacePoseData,
   FacialClipAsset,
@@ -124,6 +125,7 @@ export default function App() {
   });
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('object');
   const [coordAxesByObject, setCoordAxesByObject] = useState<Record<string, boolean>>({});
+  const [collidersByObject, setCollidersByObject] = useState<Record<string, boolean>>({});
   const [liveBonePose, setLiveBonePose] = useState<BoneTransformData | null>(null);
 
   // Live A <-> B blend preview state
@@ -919,6 +921,27 @@ export default function App() {
       return { ...prev, [objectId]: nextVal };
     });
   }, []);
+
+  const handleToggleColliders = useCallback((objectId: string) => {
+    setCollidersByObject((prev) => {
+      const nextVal = !prev[objectId];
+      controllerRef.current?.setPhysicsCollidersVisible(objectId, nextVal);
+      return { ...prev, [objectId]: nextVal };
+    });
+  }, []);
+
+  const handleUpdatePhysicsConfig = useCallback(
+    (objectId: string, config: CharacterPhysicsSettings) => {
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) =>
+          o.id === objectId ? { ...o, physicsConfig: config } : o,
+        ),
+      }));
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
 
   const handleUpdateBonePose = useCallback(
     (objectId: string, boneName: string, pose: BoneTransformData) => {
@@ -2130,6 +2153,9 @@ export default function App() {
     onToggleSkeleton: handleToggleSkeleton,
     showCoordAxes: selectedObject ? Boolean(coordAxesByObject[selectedObject.id]) : false,
     onToggleCoordAxes: handleToggleCoordAxes,
+    showColliders: selectedObject ? Boolean(collidersByObject[selectedObject.id]) : false,
+    onToggleColliders: handleToggleColliders,
+    onUpdatePhysicsConfig: handleUpdatePhysicsConfig,
     onUpdateBonePose: handleUpdateBonePose,
     onResetBone: handleResetBone,
     onResetAllBones: handleResetAllBones,

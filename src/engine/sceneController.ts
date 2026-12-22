@@ -40,10 +40,19 @@ import { areProportionsEqual } from './characterProportions';
 import {
   ArmClearanceReport,
   diagnoseArmTorsoClearance,
-  enforceArmTorsoClearance,
   getChainEndLocalPosition,
   solveChainOnRig,
 } from './ikSolver';
+import {
+  CharacterPhysicsProfile,
+  PhysicsDebugOverlayHandle,
+  PhysicsSolverState,
+  createPhysicsDebugOverlay,
+  createPhysicsSolverState,
+  getCharacterPhysicsProfile,
+  invalidateCharacterPhysicsProfile,
+  solveCharacterConstraints,
+} from './characterPhysics';
 import { HUMANOID_IK_CHAINS } from './humanoidRig';
 import {
   applyFacePoseToHumanoid,
@@ -93,6 +102,10 @@ interface ManagedEntry {
   rig: InspectedRig | null;
   boneOverlay: BoneOverlayHandle | null;
   coordOverlay: CoordinateDiagnosticHandle | null;
+  physicsProfile: CharacterPhysicsProfile | null;
+  physicsState: PhysicsSolverState | null;
+  physicsOverlay: PhysicsDebugOverlayHandle | null;
+  lastPhysicsDragMs?: number;
   ikMarkers: Map<IKChainId, THREE.Mesh>;
   ikPoleMarkers: Map<IKChainId, THREE.Mesh>;
   gazeMarker?: THREE.Mesh;
@@ -401,6 +414,10 @@ export class SceneController {
               this.callbacks.onIKHandleChange?.(this.selectedId, chainId, role, localPos, true);
             }
           } else if (this.selectedBoneName && entry.rig) {
+            this.applyEntryPhysics(entry, true);
+            entry.root.updateMatrixWorld(true);
+            entry.boneOverlay?.update();
+            entry.coordOverlay?.update();
             const bonePose = this.readBonePose(entry, this.selectedBoneName);
             if (bonePose) {
               this.callbacks.onBoneTransformChange?.(
@@ -467,7 +484,15 @@ export class SceneController {
             this.callbacks.onIKHandleChange?.(this.selectedId, chainId, role, localPos, false);
           }
         } else if (this.selectedBoneName && entry.rig) {
+          const nowMs = performance.now();
+          const lastMs = entry.lastPhysicsDragMs ?? 0;
+          if (nowMs - lastMs >= 16) {
+            entry.lastPhysicsDragMs = nowMs;
+            this.applyEntryPhysics(entry, false);
+          }
+          entry.root.updateMatrixWorld(true);
           entry.boneOverlay?.update();
+          entry.coordOverlay?.update();
           this.updateSelectionHelper();
           const bonePose = this.readBonePose(entry, this.selectedBoneName);
           if (bonePose) {
@@ -707,12 +732,37 @@ export class SceneController {
       },
     };
     entry.lastPoseSource = 'ik';
-    solveChainOnRig(entry.root, entry.rig, chainId, nextCfg);
-    enforceArmTorsoClearance(entry.root, entry.rig);
+    solveChainOnRig(entry.root, entry.rig, chainId, nextCfg, false);
+    this.applyEntryPhysics(entry, true);
     entry.root.updateMatrixWorld(true);
     entry.boneOverlay?.update();
     entry.coordOverlay?.update();
     this.updateSelectionHelper();
+  }
+
+  /**
+   * Single authoritative physics & constraint evaluation point for procedural humanoids.
+   * Immediately returns without touching bones for imported GLB/GLTF skeletons.
+   */
+  private applyEntryPhysics(entry: ManagedEntry, allowOverlayUpdate = true): void {
+    if (!entry.rig || entry.rig.info.kind !== 'humanoid_procedural') return;
+    if (!entry.physicsProfile) {
+      entry.physicsProfile = getCharacterPhysicsProfile(entry.root, entry.rig);
+    }
+    if (!entry.physicsState) {
+      entry.physicsState = createPhysicsSolverState();
+    }
+    solveCharacterConstraints(
+      entry.root,
+      entry.rig,
+      entry.physicsProfile,
+      entry.data.physicsConfig,
+      entry.physicsState,
+    );
+    if (allowOverlayUpdate && entry.physicsOverlay?.group.visible) {
+      entry.physicsOverlay.setProfile(entry.physicsProfile);
+      entry.physicsOverlay.update(entry.data.physicsConfig);
+    }
   }
 
   private disposeEntryIKMarkers(entry: ManagedEntry): void {
@@ -929,7 +979,7 @@ export class SceneController {
         [IKChainId, IKTargetData | undefined]
       >) {
         if (cfg?.enabled) {
-          solveChainOnRig(entry.root, entry.rig, chainId, cfg);
+          solveChainOnRig(entry.root, entry.rig, chainId, cfg, false);
           anyIK = true;
         }
       }
@@ -944,12 +994,9 @@ export class SceneController {
       poseSource = 'clip';
     }
 
-    // 4. Final collision-aware arm constraint after manual/IK/clip evaluation
-    // Guarantees hands and forearms remain outside the live torso across all presets
+    // 4. Authoritative unified physics & collision constraint solve after manual/IK/clip evaluation
     entry.lastPoseSource = poseSource;
-    if (entry.rig.info.kind === 'humanoid_procedural') {
-      enforceArmTorsoClearance(entry.root, entry.rig);
-    }
+    this.applyEntryPhysics(entry, true);
 
     this.applyEntryFaceAndMorphs(
       entry,
@@ -1119,6 +1166,7 @@ export class SceneController {
         const prevMorphs = existing.data.morphWeights;
         const prevGaze = existing.data.gazeTarget;
         const prevProportions = existing.data.proportions;
+        const prevPhysics = existing.data.physicsConfig;
 
         // V0.5: Rebuild procedural humanoid geometry & skeleton live when proportions change
         if (
@@ -1128,6 +1176,7 @@ export class SceneController {
           const savedAnimBones = existing.lastAnimatedBonePoses;
           const savedAnimFace = existing.lastAnimatedFacePose;
           const savedAnimMorphs = existing.lastAnimatedMorphWeights;
+          const wasCollidersVisible = Boolean(existing.physicsOverlay?.group.visible);
           if (existing.boneOverlay) {
             existing.boneOverlay.dispose();
             existing.boneOverlay = null;
@@ -1136,6 +1185,11 @@ export class SceneController {
             existing.coordOverlay.dispose();
             existing.coordOverlay = null;
           }
+          if (existing.physicsOverlay) {
+            existing.physicsOverlay.dispose();
+            existing.physicsOverlay = null;
+          }
+          invalidateCharacterPhysicsProfile(existing.root);
           this.disposeEntryIKMarkers(existing);
           this.scene.remove(existing.root);
           disposeObjectSubtree(existing.root);
@@ -1149,6 +1203,9 @@ export class SceneController {
           this.mountEntry(objData, rebuiltRoot, []);
           const mounted = this.entries.get(objData.id);
           if (mounted) {
+            if (mounted.physicsOverlay && wasCollidersVisible) {
+              mounted.physicsOverlay.group.visible = true;
+            }
             mounted.lastAnimatedBonePoses = savedAnimBones;
             mounted.lastAnimatedFacePose = savedAnimFace;
             mounted.lastAnimatedMorphWeights = savedAnimMorphs;
@@ -1181,7 +1238,9 @@ export class SceneController {
         if (
           !this.isDraggingGizmo &&
           existing.rig &&
-          (prevPoses !== objData.bonePoses || prevIK !== objData.ikTargets)
+          (prevPoses !== objData.bonePoses ||
+            prevIK !== objData.ikTargets ||
+            prevPhysics !== objData.physicsConfig)
         ) {
           this.composeEntryPose(existing, existing.lastAnimatedBonePoses);
         } else if (existing.boneOverlay && prevShowSkel !== objData.showSkeleton) {
@@ -1285,6 +1344,14 @@ export class SceneController {
         existing.boneOverlay.dispose();
         existing.boneOverlay = null;
       }
+      if (existing.coordOverlay) {
+        existing.coordOverlay.dispose();
+        existing.coordOverlay = null;
+      }
+      if (existing.physicsOverlay) {
+        existing.physicsOverlay.dispose();
+        existing.physicsOverlay = null;
+      }
       this.disposeEntryIKMarkers(existing);
       this.scene.remove(existing.root);
       disposeObjectSubtree(existing.root);
@@ -1314,6 +1381,9 @@ export class SceneController {
 
     let boneOverlay: BoneOverlayHandle | null = null;
     let coordOverlay: CoordinateDiagnosticHandle | null = null;
+    let physicsProfile: CharacterPhysicsProfile | null = null;
+    let physicsState: PhysicsSolverState | null = null;
+    let physicsOverlay: PhysicsDebugOverlayHandle | null = null;
     if (rig) {
       boneOverlay = createBoneOverlay(objData.id, root, rig);
       boneOverlay.group.visible = Boolean(objData.showSkeleton);
@@ -1321,6 +1391,13 @@ export class SceneController {
       coordOverlay = createCoordinateDiagnosticOverlay(objData.id, root, rig);
       coordOverlay.group.visible = false;
       root.add(coordOverlay.group);
+      if (rig.info.kind === 'humanoid_procedural') {
+        physicsProfile = getCharacterPhysicsProfile(root, rig);
+        physicsState = createPhysicsSolverState();
+        physicsOverlay = createPhysicsDebugOverlay(root, rig, physicsProfile);
+        physicsOverlay.group.visible = false;
+        root.add(physicsOverlay.group);
+      }
     }
 
     const entry: ManagedEntry = {
@@ -1333,6 +1410,9 @@ export class SceneController {
       rig,
       boneOverlay,
       coordOverlay,
+      physicsProfile,
+      physicsState,
+      physicsOverlay,
       ikMarkers: new Map(),
       ikPoleMarkers: new Map(),
       lastAnimatedBonePoses: null,
@@ -1553,12 +1633,19 @@ export class SceneController {
     const entry = this.entries.get(objectId);
     if (!entry || !entry.rig || entry.rig.info.kind !== 'humanoid_procedural') return null;
     entry.lastPoseSource = 'ik';
-    const solved = solveChainOnRig(entry.root, entry.rig, chainId, ikData);
-    enforceArmTorsoClearance(entry.root, entry.rig);
+    const solved = solveChainOnRig(entry.root, entry.rig, chainId, ikData, false);
+    this.applyEntryPhysics(entry, true);
     entry.root.updateMatrixWorld(true);
     entry.boneOverlay?.update();
+    entry.coordOverlay?.update();
     this.requestRender();
-    return solved;
+    if (!solved) return null;
+    const constrained: Record<string, BoneTransformData> = {};
+    for (const boneName of Object.keys(solved)) {
+      const live = this.readBonePose(entry, boneName);
+      if (live) constrained[boneName] = live;
+    }
+    return Object.keys(constrained).length > 0 ? constrained : solved;
   }
 
   public diagnoseArmTorso(objectId: string): ArmClearanceReport[] | null {
@@ -1578,6 +1665,17 @@ export class SceneController {
     if (!entry || !entry.coordOverlay) return;
     entry.coordOverlay.group.visible = visible;
     if (visible) entry.coordOverlay.update();
+    this.requestRender();
+  }
+
+  public setPhysicsCollidersVisible(objectId: string, visible: boolean): void {
+    const entry = this.entries.get(objectId);
+    if (!entry || !entry.physicsOverlay) return;
+    entry.physicsOverlay.group.visible = visible;
+    if (visible) {
+      entry.physicsOverlay.setProfile(entry.physicsProfile);
+      entry.physicsOverlay.update(entry.data.physicsConfig);
+    }
     this.requestRender();
   }
 
@@ -1649,9 +1747,7 @@ export class SceneController {
     if (!entry || !entry.rig) return;
     entry.lastPoseSource = 'manual';
     this.applySingleBonePose(entry, boneName, pose);
-    if (entry.rig.info.kind === 'humanoid_procedural') {
-      enforceArmTorsoClearance(entry.root, entry.rig);
-    }
+    this.applyEntryPhysics(entry, true);
     entry.root.updateMatrixWorld(true);
     entry.boneOverlay?.update();
     entry.coordOverlay?.update();
@@ -1931,6 +2027,10 @@ export class SceneController {
       if (entry.coordOverlay) {
         entry.coordOverlay.dispose();
         entry.coordOverlay = null;
+      }
+      if (entry.physicsOverlay) {
+        entry.physicsOverlay.dispose();
+        entry.physicsOverlay = null;
       }
       this.disposeEntryIKMarkers(entry);
       if (entry.mixer) entry.mixer.stopAllAction();

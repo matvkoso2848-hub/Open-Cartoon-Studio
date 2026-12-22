@@ -15,6 +15,7 @@ import {
   ActiveRigGizmoTarget,
   AnimationTrack,
   BoneTransformData,
+  CharacterPhysicsSettings,
   HandGestureId,
   IKChainId,
   IKTargetData,
@@ -22,6 +23,7 @@ import {
   SceneObjectData,
   Vec3,
 } from '../types/studio';
+import { DEFAULT_CHARACTER_PHYSICS_CONFIG } from '../engine/characterPhysics';
 import { HUMANOID_IK_CHAINS } from '../engine/humanoidRig';
 import { getBoneKeyframeFrames, hasBoneKeyframeAtFrame } from '../engine/animationEngine';
 import { HAND_GESTURES, isFingerBoneName } from '../engine/handGestures';
@@ -38,6 +40,9 @@ interface RigPanelProps {
   onToggleSkeleton: (objectId: string) => void;
   showCoordAxes?: boolean;
   onToggleCoordAxes?: (objectId: string) => void;
+  showColliders?: boolean;
+  onToggleColliders?: (objectId: string) => void;
+  onUpdatePhysicsConfig?: (objectId: string, config: CharacterPhysicsSettings) => void;
   onUpdateBonePose: (objectId: string, boneName: string, pose: BoneTransformData) => void;
   onResetBone: (objectId: string, boneName: string) => void;
   onResetAllBones: (objectId: string) => void;
@@ -70,6 +75,9 @@ export function RigPanel({
   onToggleSkeleton,
   showCoordAxes = false,
   onToggleCoordAxes,
+  showColliders = false,
+  onToggleColliders,
+  onUpdatePhysicsConfig,
   onUpdateBonePose,
   onResetBone,
   onResetAllBones,
@@ -88,6 +96,7 @@ export function RigPanel({
   const [showFingers, setShowFingers] = useState(false);
   const [gestureSide, setGestureSide] = useState<'left' | 'right' | 'both'>('both');
   const [ikOpen, setIkOpen] = useState(false);
+  const [physicsOpen, setPhysicsOpen] = useState(false);
   const [activeChainId, setActiveChainId] = useState<IKChainId>('rightArm');
 
   const roundedFrame = Math.round(currentFrame);
@@ -210,7 +219,7 @@ export function RigPanel({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={() => onToggleSkeleton(selectedObject.id)}
@@ -241,6 +250,22 @@ export function RigPanel({
             </button>
           )}
 
+          {isProceduralHumanoid && onToggleColliders && (
+            <button
+              type="button"
+              onClick={() => onToggleColliders(selectedObject.id)}
+              aria-pressed={showColliders}
+              title="Toggle 3D collision volumes overlay (normal / near-contact / penetration)"
+              className={`inline-flex h-9 items-center justify-center rounded border px-2.5 text-xs font-medium transition-colors md:h-8 ${
+                showColliders
+                  ? 'border-violet-500/50 bg-violet-500/15 text-violet-300'
+                  : 'border-[#323947] bg-[#222732] text-[#c5cbd6] hover:text-white'
+              }`}
+            >
+              <span>{showColliders ? 'Colliders On' : 'Colliders'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => onResetAllBones(selectedObject.id)}
@@ -251,6 +276,23 @@ export function RigPanel({
             <span>Reset Pose</span>
           </button>
         </div>
+
+        {isProceduralHumanoid && showColliders && (
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-[#9aa3b5]">
+            <span className="inline-flex items-center gap-1">
+              <span className="h-2 w-2 rounded-full bg-emerald-400" />
+              Normal
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="h-2 w-2 rounded-full bg-amber-400" />
+              Near-contact
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="h-2 w-2 rounded-full bg-red-500" />
+              Penetration
+            </span>
+          </div>
+        )}
 
         {selectedObject.playEmbeddedClip && (
           <p className="mt-2 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] leading-snug text-amber-200">
@@ -750,6 +792,146 @@ export function RigPanel({
           )}
         </section>
       )}
+
+      {/* Character Physics & Collisions Settings (Procedural Humanoid Only) */}
+      {isProceduralHumanoid && onUpdatePhysicsConfig && (() => {
+        const phys: CharacterPhysicsSettings = {
+          enabled: selectedObject.physicsConfig?.enabled ?? DEFAULT_CHARACTER_PHYSICS_CONFIG.enabled,
+          collisionEnabled:
+            selectedObject.physicsConfig?.collisionEnabled ??
+            DEFAULT_CHARACTER_PHYSICS_CONFIG.collisionEnabled,
+          jointLimitsEnabled:
+            selectedObject.physicsConfig?.jointLimitsEnabled ??
+            DEFAULT_CHARACTER_PHYSICS_CONFIG.jointLimitsEnabled,
+          selfCollisionEnabled:
+            selectedObject.physicsConfig?.selfCollisionEnabled ??
+            DEFAULT_CHARACTER_PHYSICS_CONFIG.selfCollisionEnabled,
+          fingerCollisionEnabled:
+            selectedObject.physicsConfig?.fingerCollisionEnabled ??
+            DEFAULT_CHARACTER_PHYSICS_CONFIG.fingerCollisionEnabled,
+          strength:
+            selectedObject.physicsConfig?.strength ?? DEFAULT_CHARACTER_PHYSICS_CONFIG.strength,
+        };
+        const patchPhys = (partial: Partial<CharacterPhysicsSettings>) =>
+          onUpdatePhysicsConfig(selectedObject.id, { ...phys, ...partial });
+
+        return (
+          <section className="border-t border-[#2c313d] p-3">
+            <button
+              type="button"
+              onClick={() => setPhysicsOpen((o) => !o)}
+              className="flex w-full items-center justify-between text-left text-xs font-semibold text-[#e2e6ee]"
+            >
+              <span className="flex items-center gap-1.5">
+                {physicsOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5 text-[#8a93a5]" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 text-[#8a93a5]" />
+                )}
+                <span>Physics &amp; Collisions</span>
+              </span>
+              <span
+                className={`text-[10px] font-medium ${
+                  phys.enabled ? 'text-emerald-400' : 'text-[#7c8596]'
+                }`}
+              >
+                {phys.enabled ? 'On' : 'Off'}
+              </span>
+            </button>
+
+            {physicsOpen && (
+              <div className="mt-2.5 space-y-2.5 text-[11px]">
+                <label className="flex cursor-pointer items-center justify-between text-[#c5cbd6]">
+                  <span>Physics Solver</span>
+                  <input
+                    type="checkbox"
+                    checked={phys.enabled}
+                    onChange={(e) => patchPhys({ enabled: e.target.checked })}
+                    className="h-3.5 w-3.5 accent-emerald-500"
+                  />
+                </label>
+
+                <div className={phys.enabled ? 'space-y-2' : 'space-y-2 opacity-45 pointer-events-none'}>
+                  <label className="flex cursor-pointer items-center justify-between text-[#c5cbd6]">
+                    <span>Collision Prevention</span>
+                    <input
+                      type="checkbox"
+                      checked={phys.collisionEnabled}
+                      onChange={(e) => patchPhys({ collisionEnabled: e.target.checked })}
+                      className="h-3.5 w-3.5 accent-emerald-500"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between text-[#c5cbd6]">
+                    <span>Joint Limits</span>
+                    <input
+                      type="checkbox"
+                      checked={phys.jointLimitsEnabled}
+                      onChange={(e) => patchPhys({ jointLimitsEnabled: e.target.checked })}
+                      className="h-3.5 w-3.5 accent-emerald-500"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between text-[#c5cbd6]">
+                    <span>Self-Collision (Arms / Legs)</span>
+                    <input
+                      type="checkbox"
+                      checked={phys.selfCollisionEnabled}
+                      onChange={(e) => patchPhys({ selfCollisionEnabled: e.target.checked })}
+                      className="h-3.5 w-3.5 accent-emerald-500"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between text-[#c5cbd6]">
+                    <span>Finger Collision</span>
+                    <input
+                      type="checkbox"
+                      checked={phys.fingerCollisionEnabled}
+                      onChange={(e) => patchPhys({ fingerCollisionEnabled: e.target.checked })}
+                      className="h-3.5 w-3.5 accent-emerald-500"
+                    />
+                  </label>
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-[#96a0b2]">
+                      <span>Collision Strength</span>
+                      <span className="font-mono-num text-[#e2e6ee]">
+                        {Math.round(phys.strength * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={phys.strength}
+                      onChange={(e) => patchPhys({ strength: parseFloat(e.target.value) })}
+                      aria-label="Collision strength"
+                      className="h-1.5 w-full cursor-pointer accent-emerald-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdatePhysicsConfig(selectedObject.id, {
+                        enabled: DEFAULT_CHARACTER_PHYSICS_CONFIG.enabled,
+                        collisionEnabled: DEFAULT_CHARACTER_PHYSICS_CONFIG.collisionEnabled,
+                        jointLimitsEnabled: DEFAULT_CHARACTER_PHYSICS_CONFIG.jointLimitsEnabled,
+                        selfCollisionEnabled: DEFAULT_CHARACTER_PHYSICS_CONFIG.selfCollisionEnabled,
+                        fingerCollisionEnabled:
+                          DEFAULT_CHARACTER_PHYSICS_CONFIG.fingerCollisionEnabled,
+                        strength: DEFAULT_CHARACTER_PHYSICS_CONFIG.strength,
+                      })
+                    }
+                    className="inline-flex h-7 items-center justify-center rounded border border-[#323947] px-2 text-[11px] text-[#b5bcc9] hover:text-white"
+                  >
+                    Reset Defaults
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+        );
+      })()}
     </div>
   );
 }

@@ -338,6 +338,17 @@ export interface SceneObjectData {
   phonemeTrack?: PhonemeKeyframe[];
   /** Adjustable procedural humanoid body proportions (Version 0.5) */
   proportions?: CharacterProportions;
+  /** Optional per-character physics & collision solver settings (Version 0.8 Stage C) */
+  physicsConfig?: CharacterPhysicsSettings;
+}
+
+export interface CharacterPhysicsSettings {
+  enabled: boolean;
+  collisionEnabled: boolean;
+  jointLimitsEnabled: boolean;
+  selfCollisionEnabled: boolean;
+  fingerCollisionEnabled: boolean;
+  strength: number;
 }
 
 /**

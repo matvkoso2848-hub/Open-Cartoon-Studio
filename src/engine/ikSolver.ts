@@ -862,6 +862,7 @@ export function solveChainOnRig(
   rig: InspectedRig,
   chainId: IKChainId,
   ikData: IKTargetData,
+  applyTorsoClearance = true,
 ): Record<string, BoneTransformData> | null {
   const def = HUMANOID_IK_CHAINS[chainId];
   if (!def) return null;
@@ -876,7 +877,7 @@ export function solveChainOnRig(
   if (!upperRest || !lowerRest) return null;
 
   const isArm = chainId === 'leftArm' || chainId === 'rightArm';
-  const torsoProfile = isArm ? getTorsoCollisionProfile(objectRoot, rig) : null;
+  const torsoProfile = isArm && applyTorsoClearance ? getTorsoCollisionProfile(objectRoot, rig) : null;
 
   // Reset chain to rest pose temporarily so bone axes align predictably before solving
   upperBone.quaternion.copy(upperRest.quaternion);
@@ -1080,7 +1081,8 @@ export function solveChainOnRig(
   lowerBone.updateMatrixWorld(true);
 
   // Final pass guaranteeing both hand mesh extremes and forearm segment clear the live torso
-  if (isArm) {
+  // (skipped when caller runs the unified characterPhysics solver immediately after IK)
+  if (isArm && applyTorsoClearance) {
     enforceArmTorsoClearance(objectRoot, rig);
   }
 
