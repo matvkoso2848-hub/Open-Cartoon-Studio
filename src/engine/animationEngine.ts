@@ -31,6 +31,53 @@ const _quatOut = new THREE.Quaternion();
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
 
+interface CachedTrackData {
+  sourceKeyframesRef: Keyframe[];
+  sourceLength: number;
+  sourceFrames: number[];
+  sourceInterps: InterpolationMode[];
+  sourceTransformRefs: TransformData[];
+  sourceBoneRefs: Array<Record<string, BoneTransformData> | undefined>;
+  sourceRigRefs: Array<Record<string, Vec3> | undefined>;
+  sourceFaceRefs: Array<FacePoseData | undefined>;
+  sourceEyeRefs: Array<Partial<FacePoseData> | undefined>;
+  sourceMouthRefs: Array<Partial<FacePoseData> | undefined>;
+  sourceMorphRefs: Array<Record<string, number> | undefined>;
+  sorted: Keyframe[];
+  kfBones: Array<Record<string, BoneTransformData> | undefined>;
+  boneNames: string[];
+  boneKeyIndices: number[][];
+  faceIndices: number[];
+  eyeIndices: number[];
+  mouthIndices: number[];
+  morphNames: string[];
+  morphKeyIndices: number[][];
+}
+
+const trackEvalCache = new WeakMap<AnimationTrack, CachedTrackData>();
+const _trackBracket: [number, number] = [-1, -1];
+let trackCacheHits = 0;
+let trackCacheMisses = 0;
+
+/**
+ * Explicitly invalidates cached sorted keyframes and channel indices for a track.
+ * Top-level keyframe array/field/reference edits are also detected automatically.
+ */
+export function invalidateTrackCache(track?: AnimationTrack): void {
+  if (track) {
+    trackEvalCache.delete(track);
+  }
+}
+
+export function getTrackCacheStats(): { hits: number; misses: number } {
+  return { hits: trackCacheHits, misses: trackCacheMisses };
+}
+
+export function resetTrackCacheStats(): void {
+  trackCacheHits = 0;
+  trackCacheMisses = 0;
+}
+
 export function sortKeyframes(keyframes: Keyframe[]): Keyframe[] {
   return [...keyframes].sort((a, b) => a.frame - b.frame);
 }
@@ -39,17 +86,255 @@ export function sortKeyframes(keyframes: Keyframe[]): Keyframe[] {
  * Normalizes a keyframe's bone pose map, transparently supporting legacy V1 `rigPose`.
  */
 function readKeyframeBonePoses(kf: Keyframe): Record<string, BoneTransformData> | undefined {
-  if (kf.bonePoses && Object.keys(kf.bonePoses).length > 0) {
-    return kf.bonePoses;
-  }
-  if (kf.rigPose && Object.keys(kf.rigPose).length > 0) {
-    const out: Record<string, BoneTransformData> = {};
-    for (const [boneName, rot] of Object.entries(kf.rigPose)) {
-      out[boneName] = { rotation: { ...rot } };
+  if (kf.bonePoses) {
+    for (const _ in kf.bonePoses) {
+      if (Object.prototype.hasOwnProperty.call(kf.bonePoses, _)) {
+        return kf.bonePoses;
+      }
     }
-    return out;
+  }
+  if (kf.rigPose) {
+    let hasAny = false;
+    for (const _ in kf.rigPose) {
+      if (Object.prototype.hasOwnProperty.call(kf.rigPose, _)) {
+        hasAny = true;
+        break;
+      }
+    }
+    if (hasAny) {
+      const out: Record<string, BoneTransformData> = {};
+      for (const boneName in kf.rigPose) {
+        if (Object.prototype.hasOwnProperty.call(kf.rigPose, boneName)) {
+          out[boneName] = { rotation: { ...kf.rigPose[boneName] } };
+        }
+      }
+      return out;
+    }
   }
   return undefined;
+}
+
+function isTrackCacheValid(cached: CachedTrackData, track: AnimationTrack): boolean {
+  const kfs = track.keyframes;
+  if (cached.sourceKeyframesRef !== kfs) return false;
+  const len = kfs.length;
+  if (cached.sourceLength !== len) return false;
+  for (let i = 0; i < len; i++) {
+    const k = kfs[i];
+    if (
+      cached.sourceFrames[i] !== k.frame ||
+      cached.sourceInterps[i] !== k.interpolation ||
+      cached.sourceTransformRefs[i] !== k.transform ||
+      cached.sourceBoneRefs[i] !== k.bonePoses ||
+      cached.sourceRigRefs[i] !== k.rigPose ||
+      cached.sourceFaceRefs[i] !== k.facePose ||
+      cached.sourceEyeRefs[i] !== k.eyePose ||
+      cached.sourceMouthRefs[i] !== k.mouthPose ||
+      cached.sourceMorphRefs[i] !== k.morphWeights
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getOrBuildTrackCache(track: AnimationTrack): CachedTrackData {
+  const existing = trackEvalCache.get(track);
+  if (existing && isTrackCacheValid(existing, track)) {
+    trackCacheHits++;
+    return existing;
+  }
+  trackCacheMisses++;
+
+  const kfs = track.keyframes;
+  const len = kfs.length;
+  const sourceFrames = new Array<number>(len);
+  const sourceInterps = new Array<InterpolationMode>(len);
+  const sourceTransformRefs = new Array<TransformData>(len);
+  const sourceBoneRefs = new Array<Record<string, BoneTransformData> | undefined>(len);
+  const sourceRigRefs = new Array<Record<string, Vec3> | undefined>(len);
+  const sourceFaceRefs = new Array<FacePoseData | undefined>(len);
+  const sourceEyeRefs = new Array<Partial<FacePoseData> | undefined>(len);
+  const sourceMouthRefs = new Array<Partial<FacePoseData> | undefined>(len);
+  const sourceMorphRefs = new Array<Record<string, number> | undefined>(len);
+
+  let isAlreadySorted = true;
+  for (let i = 0; i < len; i++) {
+    const k = kfs[i];
+    sourceFrames[i] = k.frame;
+    sourceInterps[i] = k.interpolation;
+    sourceTransformRefs[i] = k.transform;
+    sourceBoneRefs[i] = k.bonePoses;
+    sourceRigRefs[i] = k.rigPose;
+    sourceFaceRefs[i] = k.facePose;
+    sourceEyeRefs[i] = k.eyePose;
+    sourceMouthRefs[i] = k.mouthPose;
+    sourceMorphRefs[i] = k.morphWeights;
+    if (i > 0 && k.frame < kfs[i - 1].frame) {
+      isAlreadySorted = false;
+    }
+  }
+
+  const sorted = isAlreadySorted ? kfs.slice() : kfs.slice().sort((a, b) => a.frame - b.frame);
+  const kfBones = new Array<Record<string, BoneTransformData> | undefined>(sorted.length);
+  const boneSlotMap = new Map<string, number>();
+  const boneNames: string[] = [];
+  const boneKeyIndices: number[][] = [];
+  const faceIndices: number[] = [];
+  const eyeIndices: number[] = [];
+  const mouthIndices: number[] = [];
+  const morphSlotMap = new Map<string, number>();
+  const morphNames: string[] = [];
+  const morphKeyIndices: number[][] = [];
+
+  for (let i = 0; i < sorted.length; i++) {
+    const kf = sorted[i];
+    const poses = readKeyframeBonePoses(kf);
+    kfBones[i] = poses;
+    if (poses) {
+      for (const name in poses) {
+        if (!Object.prototype.hasOwnProperty.call(poses, name)) continue;
+        let slot = boneSlotMap.get(name);
+        if (slot === undefined) {
+          slot = boneNames.length;
+          boneSlotMap.set(name, slot);
+          boneNames.push(name);
+          boneKeyIndices.push([]);
+        }
+        boneKeyIndices[slot].push(i);
+      }
+    }
+    if (kf.facePose) faceIndices.push(i);
+    if (kf.eyePose) eyeIndices.push(i);
+    if (kf.mouthPose) mouthIndices.push(i);
+    if (kf.morphWeights) {
+      const mw = kf.morphWeights;
+      for (const name in mw) {
+        if (!Object.prototype.hasOwnProperty.call(mw, name)) continue;
+        let slot = morphSlotMap.get(name);
+        if (slot === undefined) {
+          slot = morphNames.length;
+          morphSlotMap.set(name, slot);
+          morphNames.push(name);
+          morphKeyIndices.push([]);
+        }
+        morphKeyIndices[slot].push(i);
+      }
+    }
+  }
+
+  const entry: CachedTrackData = {
+    sourceKeyframesRef: kfs,
+    sourceLength: len,
+    sourceFrames,
+    sourceInterps,
+    sourceTransformRefs,
+    sourceBoneRefs,
+    sourceRigRefs,
+    sourceFaceRefs,
+    sourceEyeRefs,
+    sourceMouthRefs,
+    sourceMorphRefs,
+    sorted,
+    kfBones,
+    boneNames,
+    boneKeyIndices,
+    faceIndices,
+    eyeIndices,
+    mouthIndices,
+    morphNames,
+    morphKeyIndices,
+  };
+  trackEvalCache.set(track, entry);
+  return entry;
+}
+
+function findTrackBracketInIndices(
+  sorted: Keyframe[],
+  indices: number[],
+  frame: number,
+  out: [number, number],
+): void {
+  const count = indices.length;
+  if (count === 0) {
+    out[0] = -1;
+    out[1] = -1;
+    return;
+  }
+  const first = indices[0];
+  if (count === 1 || frame <= sorted[first].frame) {
+    out[0] = first;
+    out[1] = first;
+    return;
+  }
+  const last = indices[count - 1];
+  if (frame >= sorted[last].frame) {
+    out[0] = last;
+    out[1] = last;
+    return;
+  }
+  let lo = 0;
+  let hi = count - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[indices[mid]].frame <= frame) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  const prevIdx = indices[lo];
+  const nextIdx = indices[hi];
+  if (sorted[prevIdx].frame === frame) {
+    out[0] = prevIdx;
+    out[1] = prevIdx;
+  } else if (sorted[nextIdx].frame === frame) {
+    out[0] = nextIdx;
+    out[1] = nextIdx;
+  } else {
+    out[0] = prevIdx;
+    out[1] = nextIdx;
+  }
+}
+
+function findTrackBracketAll(sorted: Keyframe[], frame: number, out: [number, number]): void {
+  const count = sorted.length;
+  if (count === 0) {
+    out[0] = -1;
+    out[1] = -1;
+    return;
+  }
+  if (count === 1 || frame <= sorted[0].frame) {
+    out[0] = 0;
+    out[1] = 0;
+    return;
+  }
+  const last = count - 1;
+  if (frame >= sorted[last].frame) {
+    out[0] = last;
+    out[1] = last;
+    return;
+  }
+  let lo = 0;
+  let hi = last;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid].frame <= frame) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  if (sorted[lo].frame === frame) {
+    out[0] = lo;
+    out[1] = lo;
+  } else if (sorted[hi].frame === frame) {
+    out[0] = hi;
+    out[1] = hi;
+  } else {
+    out[0] = lo;
+    out[1] = hi;
+  }
 }
 
 /**
@@ -144,28 +429,20 @@ export function evaluateTrackAtFrame(
     return null;
   }
 
-  const keys = track.keyframes;
-  if (keys.length === 1 || frame <= keys[0].frame) {
-    return cloneTransform(keys[0].transform);
-  }
+  const cache = getOrBuildTrackCache(track);
+  const keys = cache.sorted;
+  findTrackBracketAll(keys, frame, _trackBracket);
+  const prev = _trackBracket[0];
+  const next = _trackBracket[1];
+  if (prev === -1) return null;
+  if (prev === next) return cloneTransform(keys[prev].transform);
 
-  const last = keys[keys.length - 1];
-  if (frame >= last.frame) {
-    return cloneTransform(last.transform);
-  }
-
-  for (let i = 0; i < keys.length - 1; i++) {
-    const k0 = keys[i];
-    const k1 = keys[i + 1];
-    if (frame >= k0.frame && frame <= k1.frame) {
-      const span = k1.frame - k0.frame;
-      if (span <= 0) return cloneTransform(k1.transform);
-      const t = (frame - k0.frame) / span;
-      return interpolateTransforms(k0.transform, k1.transform, t, k0.interpolation);
-    }
-  }
-
-  return cloneTransform(last.transform);
+  const k0 = keys[prev];
+  const k1 = keys[next];
+  const span = k1.frame - k0.frame;
+  if (span <= 0) return cloneTransform(k1.transform);
+  const t = (frame - k0.frame) / span;
+  return interpolateTransforms(k0.transform, k1.transform, t, k0.interpolation);
 }
 
 /**
@@ -180,77 +457,45 @@ export function evaluateBonePosesAtFrame(
     return null;
   }
 
-  const boneNames = new Set<string>();
-  const kfBonesCache: Array<Record<string, BoneTransformData> | undefined> = [];
-  for (const kf of track.keyframes) {
-    const poses = readKeyframeBonePoses(kf);
-    kfBonesCache.push(poses);
-    if (poses) {
-      for (const name of Object.keys(poses)) {
-        boneNames.add(name);
-      }
-    }
-  }
-
-  if (boneNames.size === 0) {
+  const cache = getOrBuildTrackCache(track);
+  const boneNames = cache.boneNames;
+  if (boneNames.length === 0) {
     return null;
   }
 
+  const sorted = cache.sorted;
+  const kfBones = cache.kfBones;
+  const boneKeyIndices = cache.boneKeyIndices;
   const result: Record<string, BoneTransformData> = {};
 
-  for (const boneName of boneNames) {
-    let prevIdx = -1;
-    let nextIdx = -1;
-    let firstIdx = -1;
-    let lastIdx = -1;
-
-    for (let i = 0; i < track.keyframes.length; i++) {
-      const poses = kfBonesCache[i];
-      if (!poses || !(boneName in poses)) continue;
-      if (firstIdx === -1) firstIdx = i;
-      lastIdx = i;
-
-      const kfFrame = track.keyframes[i].frame;
-      if (kfFrame <= frame) {
-        prevIdx = i;
-      }
-      if (kfFrame >= frame && nextIdx === -1) {
-        nextIdx = i;
-      }
-    }
-
-    if (firstIdx === -1) continue;
-
-    if (prevIdx === -1) {
-      result[boneName] = cloneBoneTransform(kfBonesCache[firstIdx]![boneName]);
-      continue;
-    }
-    if (nextIdx === -1) {
-      result[boneName] = cloneBoneTransform(kfBonesCache[lastIdx]![boneName]);
-      continue;
-    }
+  for (let b = 0; b < boneNames.length; b++) {
+    const boneName = boneNames[b];
+    findTrackBracketInIndices(sorted, boneKeyIndices[b], frame, _trackBracket);
+    const prevIdx = _trackBracket[0];
+    const nextIdx = _trackBracket[1];
+    if (prevIdx === -1) continue;
     if (prevIdx === nextIdx) {
-      result[boneName] = cloneBoneTransform(kfBonesCache[prevIdx]![boneName]);
+      result[boneName] = cloneBoneTransform(kfBones[prevIdx]![boneName]);
       continue;
     }
 
-    const k0 = track.keyframes[prevIdx];
-    const k1 = track.keyframes[nextIdx];
+    const k0 = sorted[prevIdx];
+    const k1 = sorted[nextIdx];
     const span = k1.frame - k0.frame;
     if (span <= 0) {
-      result[boneName] = cloneBoneTransform(kfBonesCache[nextIdx]![boneName]);
+      result[boneName] = cloneBoneTransform(kfBones[nextIdx]![boneName]);
       continue;
     }
     const t = (frame - k0.frame) / span;
     result[boneName] = interpolateBoneTransforms(
-      kfBonesCache[prevIdx]![boneName],
-      kfBonesCache[nextIdx]![boneName],
+      kfBones[prevIdx]![boneName],
+      kfBones[nextIdx]![boneName],
       t,
       k0.interpolation,
     );
   }
 
-  return Object.keys(result).length > 0 ? result : null;
+  return result;
 }
 
 /**
@@ -550,28 +795,17 @@ export function evaluateFacePoseAtFrame(
   frame: number,
 ): FacePoseData | null {
   if (!track || track.keyframes.length === 0) return null;
+  const cache = getOrBuildTrackCache(track);
+  if (cache.faceIndices.length === 0) return null;
 
-  let prevIdx = -1;
-  let nextIdx = -1;
-  let firstIdx = -1;
-  let lastIdx = -1;
+  findTrackBracketInIndices(cache.sorted, cache.faceIndices, frame, _trackBracket);
+  const prevIdx = _trackBracket[0];
+  const nextIdx = _trackBracket[1];
+  if (prevIdx === -1) return null;
+  if (prevIdx === nextIdx) return cloneFacePose(cache.sorted[prevIdx].facePose!);
 
-  for (let i = 0; i < track.keyframes.length; i++) {
-    const kf = track.keyframes[i];
-    if (!kf.facePose) continue;
-    if (firstIdx === -1) firstIdx = i;
-    lastIdx = i;
-    if (kf.frame <= frame) prevIdx = i;
-    if (kf.frame >= frame && nextIdx === -1) nextIdx = i;
-  }
-
-  if (firstIdx === -1) return null;
-  if (prevIdx === -1) return cloneFacePose(track.keyframes[firstIdx].facePose!);
-  if (nextIdx === -1) return cloneFacePose(track.keyframes[lastIdx].facePose!);
-  if (prevIdx === nextIdx) return cloneFacePose(track.keyframes[prevIdx].facePose!);
-
-  const k0 = track.keyframes[prevIdx];
-  const k1 = track.keyframes[nextIdx];
+  const k0 = cache.sorted[prevIdx];
+  const k1 = cache.sorted[nextIdx];
   const span = k1.frame - k0.frame;
   if (span <= 0) return cloneFacePose(k1.facePose!);
   const alpha = easeAlpha((frame - k0.frame) / span, k0.interpolation);
@@ -586,36 +820,24 @@ export function evaluateMorphWeightsAtFrame(
   frame: number,
 ): Record<string, number> | null {
   if (!track || track.keyframes.length === 0) return null;
+  const cache = getOrBuildTrackCache(track);
+  const morphNames = cache.morphNames;
+  if (morphNames.length === 0) return null;
 
-  const morphNames = new Set<string>();
-  for (const kf of track.keyframes) {
-    if (kf.morphWeights) {
-      for (const name of Object.keys(kf.morphWeights)) morphNames.add(name);
-    }
-  }
-  if (morphNames.size === 0) return null;
-
+  const sorted = cache.sorted;
+  const morphKeyIndices = cache.morphKeyIndices;
   const result: Record<string, number> = {};
-  for (const name of morphNames) {
-    let prev = -1;
-    let next = -1;
-    let first = -1;
-    let last = -1;
-    for (let i = 0; i < track.keyframes.length; i++) {
-      const mw = track.keyframes[i].morphWeights;
-      if (!mw || !(name in mw)) continue;
-      if (first === -1) first = i;
-      last = i;
-      if (track.keyframes[i].frame <= frame) prev = i;
-      if (track.keyframes[i].frame >= frame && next === -1) next = i;
-    }
-    if (first === -1) continue;
-    if (prev === -1) result[name] = track.keyframes[first].morphWeights![name];
-    else if (next === -1) result[name] = track.keyframes[last].morphWeights![name];
-    else if (prev === next) result[name] = track.keyframes[prev].morphWeights![name];
-    else {
-      const k0 = track.keyframes[prev];
-      const k1 = track.keyframes[next];
+  for (let m = 0; m < morphNames.length; m++) {
+    const name = morphNames[m];
+    findTrackBracketInIndices(sorted, morphKeyIndices[m], frame, _trackBracket);
+    const prev = _trackBracket[0];
+    const next = _trackBracket[1];
+    if (prev === -1) continue;
+    if (prev === next) {
+      result[name] = sorted[prev].morphWeights![name];
+    } else {
+      const k0 = sorted[prev];
+      const k1 = sorted[next];
       const span = Math.max(1e-5, k1.frame - k0.frame);
       const alpha = easeAlpha((frame - k0.frame) / span, k0.interpolation);
       const a = k0.morphWeights![name];
@@ -623,7 +845,7 @@ export function evaluateMorphWeightsAtFrame(
       result[name] = roundNum(a + (b - a) * alpha, 4);
     }
   }
-  return Object.keys(result).length > 0 ? result : null;
+  return result;
 }
 
 export function upsertFaceKeyframe(
@@ -730,34 +952,26 @@ function evaluatePartialFaceChannel(
   keys: Array<keyof FacePoseData>,
 ): Partial<FacePoseData> | null {
   if (!track || track.keyframes.length === 0) return null;
-  let prevIdx = -1;
-  let nextIdx = -1;
-  let firstIdx = -1;
-  let lastIdx = -1;
+  const cache = getOrBuildTrackCache(track);
+  const indices = field === 'eyePose' ? cache.eyeIndices : cache.mouthIndices;
+  if (indices.length === 0) return null;
 
-  for (let i = 0; i < track.keyframes.length; i++) {
-    const sub = track.keyframes[i][field];
-    if (!sub) continue;
-    if (firstIdx === -1) firstIdx = i;
-    lastIdx = i;
-    if (track.keyframes[i].frame <= frame) prevIdx = i;
-    if (track.keyframes[i].frame >= frame && nextIdx === -1) nextIdx = i;
-  }
+  findTrackBracketInIndices(cache.sorted, indices, frame, _trackBracket);
+  const prevIdx = _trackBracket[0];
+  const nextIdx = _trackBracket[1];
+  if (prevIdx === -1) return null;
+  if (prevIdx === nextIdx) return { ...cache.sorted[prevIdx][field]! };
 
-  if (firstIdx === -1) return null;
-  if (prevIdx === -1) return { ...track.keyframes[firstIdx][field]! };
-  if (nextIdx === -1) return { ...track.keyframes[lastIdx][field]! };
-  if (prevIdx === nextIdx) return { ...track.keyframes[prevIdx][field]! };
-
-  const k0 = track.keyframes[prevIdx];
-  const k1 = track.keyframes[nextIdx];
+  const k0 = cache.sorted[prevIdx];
+  const k1 = cache.sorted[nextIdx];
   const span = k1.frame - k0.frame;
   if (span <= 0) return { ...k1[field]! };
   const alpha = easeAlpha((frame - k0.frame) / span, k0.interpolation);
   const p0 = k0[field]!;
   const p1 = k1[field]!;
   const out: Partial<FacePoseData> = {};
-  for (const k of keys) {
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
     const v0 = p0[k];
     const v1 = p1[k];
     if (v0 !== undefined && v1 !== undefined) {

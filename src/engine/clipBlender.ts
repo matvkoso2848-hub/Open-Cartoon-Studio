@@ -70,6 +70,210 @@ function easeByMode(t: number, mode: InterpolationMode): number {
   return c;
 }
 
+interface CachedClipData {
+  sourceKeyframesRef: AnimationClipKeyframe[];
+  sourceLength: number;
+  sourceFrames: number[];
+  sourceInterps: InterpolationMode[];
+  sourceBoneRefs: Array<Record<string, BoneTransformData> | undefined>;
+  sourceRootPosRefs: Array<Vec3 | undefined>;
+  sourceRootRotRefs: Array<Vec3 | undefined>;
+  sourceFaceRefs: Array<FacePoseData | undefined>;
+  sourceDuration: number;
+  sorted: AnimationClipKeyframe[];
+  boneNames: string[];
+  boneKeyIndices: number[][];
+  rootPosIndices: number[];
+  rootRotIndices: number[];
+  faceIndices: number[];
+}
+
+const clipEvalCache = new WeakMap<AnimationClipAsset, CachedClipData>();
+let clipCacheHits = 0;
+let clipCacheMisses = 0;
+
+/**
+ * Explicitly invalidates cached sorted keyframes and index tables for a clip.
+ * Usually unnecessary when keyframes are replaced or modified at top-level fields,
+ * since automatic validation detects array, length, frame, interpolation, and payload reference edits.
+ */
+export function invalidateClipCache(clip?: AnimationClipAsset): void {
+  if (clip) {
+    clipEvalCache.delete(clip);
+  }
+}
+
+/**
+ * Lightweight cache introspection helper for diagnostics and automated tests.
+ */
+export function getClipCacheStats(): { hits: number; misses: number } {
+  return { hits: clipCacheHits, misses: clipCacheMisses };
+}
+
+export function resetClipCacheStats(): void {
+  clipCacheHits = 0;
+  clipCacheMisses = 0;
+}
+
+function isClipCacheValid(cached: CachedClipData, clip: AnimationClipAsset): boolean {
+  const kfs = clip.keyframes;
+  if (cached.sourceKeyframesRef !== kfs) return false;
+  if (cached.sourceDuration !== clip.durationFrames) return false;
+  const len = kfs.length;
+  if (cached.sourceLength !== len) return false;
+  for (let i = 0; i < len; i++) {
+    const k = kfs[i];
+    if (
+      cached.sourceFrames[i] !== k.frame ||
+      cached.sourceInterps[i] !== k.interpolation ||
+      cached.sourceBoneRefs[i] !== k.bonePoses ||
+      cached.sourceRootPosRefs[i] !== k.rootOffset?.position ||
+      cached.sourceRootRotRefs[i] !== k.rootOffset?.rotation ||
+      cached.sourceFaceRefs[i] !== k.facePose
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getOrBuildClipCache(clip: AnimationClipAsset): CachedClipData {
+  const existing = clipEvalCache.get(clip);
+  if (existing && isClipCacheValid(existing, clip)) {
+    clipCacheHits++;
+    return existing;
+  }
+  clipCacheMisses++;
+
+  const kfs = clip.keyframes;
+  const len = kfs.length;
+  const sourceFrames = new Array<number>(len);
+  const sourceInterps = new Array<InterpolationMode>(len);
+  const sourceBoneRefs = new Array<Record<string, BoneTransformData> | undefined>(len);
+  const sourceRootPosRefs = new Array<Vec3 | undefined>(len);
+  const sourceRootRotRefs = new Array<Vec3 | undefined>(len);
+  const sourceFaceRefs = new Array<FacePoseData | undefined>(len);
+
+  let isAlreadySorted = true;
+  for (let i = 0; i < len; i++) {
+    const k = kfs[i];
+    sourceFrames[i] = k.frame;
+    sourceInterps[i] = k.interpolation;
+    sourceBoneRefs[i] = k.bonePoses;
+    sourceRootPosRefs[i] = k.rootOffset?.position;
+    sourceRootRotRefs[i] = k.rootOffset?.rotation;
+    sourceFaceRefs[i] = k.facePose;
+    if (i > 0 && k.frame < kfs[i - 1].frame) {
+      isAlreadySorted = false;
+    }
+  }
+
+  const sorted = isAlreadySorted ? kfs.slice() : kfs.slice().sort((a, b) => a.frame - b.frame);
+
+  const boneNameToSlot = new Map<string, number>();
+  const boneNames: string[] = [];
+  const boneKeyIndices: number[][] = [];
+  const rootPosIndices: number[] = [];
+  const rootRotIndices: number[] = [];
+  const faceIndices: number[] = [];
+
+  for (let i = 0; i < sorted.length; i++) {
+    const kf = sorted[i];
+    const poses = kf.bonePoses;
+    if (poses) {
+      for (const name in poses) {
+        if (!Object.prototype.hasOwnProperty.call(poses, name)) continue;
+        let slot = boneNameToSlot.get(name);
+        if (slot === undefined) {
+          slot = boneNames.length;
+          boneNameToSlot.set(name, slot);
+          boneNames.push(name);
+          boneKeyIndices.push([]);
+        }
+        boneKeyIndices[slot].push(i);
+      }
+    }
+    if (kf.rootOffset?.position) rootPosIndices.push(i);
+    if (kf.rootOffset?.rotation) rootRotIndices.push(i);
+    if (kf.facePose) faceIndices.push(i);
+  }
+
+  const entry: CachedClipData = {
+    sourceKeyframesRef: kfs,
+    sourceLength: len,
+    sourceFrames,
+    sourceInterps,
+    sourceBoneRefs,
+    sourceRootPosRefs,
+    sourceRootRotRefs,
+    sourceFaceRefs,
+    sourceDuration: clip.durationFrames,
+    sorted,
+    boneNames,
+    boneKeyIndices,
+    rootPosIndices,
+    rootRotIndices,
+    faceIndices,
+  };
+  clipEvalCache.set(clip, entry);
+  return entry;
+}
+
+/**
+ * Finds bracketing keyframe indices inside a pre-indexed sparse channel array.
+ * Returns packed [prevSortedIdx, nextSortedIdx], or [-1, -1] if empty.
+ */
+function findBracketInIndices(
+  sorted: AnimationClipKeyframe[],
+  indices: number[],
+  frame: number,
+  out: [number, number],
+): void {
+  const count = indices.length;
+  if (count === 0) {
+    out[0] = -1;
+    out[1] = -1;
+    return;
+  }
+  const first = indices[0];
+  if (count === 1 || frame <= sorted[first].frame) {
+    out[0] = first;
+    out[1] = first;
+    return;
+  }
+  const last = indices[count - 1];
+  if (frame >= sorted[last].frame) {
+    out[0] = last;
+    out[1] = last;
+    return;
+  }
+  // Binary search for largest index with sorted[indices[mid]].frame <= frame
+  let lo = 0;
+  let hi = count - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[indices[mid]].frame <= frame) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  const prevIdx = indices[lo];
+  const nextIdx = indices[hi];
+  if (sorted[prevIdx].frame === frame) {
+    out[0] = prevIdx;
+    out[1] = prevIdx;
+  } else if (sorted[nextIdx].frame === frame) {
+    out[0] = nextIdx;
+    out[1] = nextIdx;
+  } else {
+    out[0] = prevIdx;
+    out[1] = nextIdx;
+  }
+}
+
+const _bracket: [number, number] = [-1, -1];
+
 /**
  * Evaluates a single AnimationClipAsset at a local frame (0 .. durationFrames).
  * Bones, root offsets, and facial poses are interpolated independently across keyframes
@@ -85,40 +289,19 @@ export function evaluateClipAtLocalFrame(
     ? ((rawLocalFrame % duration) + duration) % duration
     : Math.max(0, Math.min(duration, rawLocalFrame));
 
-  const sorted = [...clip.keyframes].sort((a, b) => a.frame - b.frame);
-  const boneNames = new Set<string>();
-  let hasRootPos = false;
-  let hasRootRot = false;
-  let hasFace = false;
-
-  for (const kf of sorted) {
-    if (kf.bonePoses) {
-      for (const name of Object.keys(kf.bonePoses)) boneNames.add(name);
-    }
-    if (kf.rootOffset?.position) hasRootPos = true;
-    if (kf.rootOffset?.rotation) hasRootRot = true;
-    if (kf.facePose) hasFace = true;
-  }
+  const cache = getOrBuildClipCache(clip);
+  const sorted = cache.sorted;
+  const boneNames = cache.boneNames;
+  const boneKeyIndices = cache.boneKeyIndices;
 
   const bonePoses: Record<string, BoneTransformData> = {};
-  for (const boneName of boneNames) {
-    let prev = -1;
-    let next = -1;
-    let first = -1;
-    let last = -1;
-    for (let i = 0; i < sorted.length; i++) {
-      if (!sorted[i].bonePoses || !(boneName in sorted[i].bonePoses!)) continue;
-      if (first === -1) first = i;
-      last = i;
-      if (sorted[i].frame <= localFrame) prev = i;
-      if (sorted[i].frame >= localFrame && next === -1) next = i;
-    }
-    if (first === -1) continue;
-    if (prev === -1) {
-      bonePoses[boneName] = cloneBoneTransform(sorted[first].bonePoses![boneName]);
-    } else if (next === -1) {
-      bonePoses[boneName] = cloneBoneTransform(sorted[last].bonePoses![boneName]);
-    } else if (prev === next) {
+  for (let b = 0; b < boneNames.length; b++) {
+    const boneName = boneNames[b];
+    findBracketInIndices(sorted, boneKeyIndices[b], localFrame, _bracket);
+    const prev = _bracket[0];
+    const next = _bracket[1];
+    if (prev === -1) continue;
+    if (prev === next) {
       bonePoses[boneName] = cloneBoneTransform(sorted[prev].bonePoses![boneName]);
     } else {
       const k0 = sorted[prev];
@@ -134,62 +317,57 @@ export function evaluateClipAtLocalFrame(
     }
   }
 
-  const evalOffset = (getter: (k: AnimationClipKeyframe) => Vec3 | undefined, isRot: boolean): Vec3 => {
-    let prev = -1;
-    let next = -1;
-    let first = -1;
-    let last = -1;
-    for (let i = 0; i < sorted.length; i++) {
-      if (!getter(sorted[i])) continue;
-      if (first === -1) first = i;
-      last = i;
-      if (sorted[i].frame <= localFrame) prev = i;
-      if (sorted[i].frame >= localFrame && next === -1) next = i;
+  let rootOffsetPos: Vec3;
+  if (cache.rootPosIndices.length === 0) {
+    rootOffsetPos = { x: 0, y: 0, z: 0 };
+  } else {
+    findBracketInIndices(sorted, cache.rootPosIndices, localFrame, _bracket);
+    const prev = _bracket[0];
+    const next = _bracket[1];
+    if (prev === next) {
+      const p = sorted[prev].rootOffset!.position!;
+      rootOffsetPos = { x: p.x, y: p.y, z: p.z };
+    } else {
+      const k0 = sorted[prev];
+      const k1 = sorted[next];
+      const span = Math.max(1e-5, k1.frame - k0.frame);
+      const alpha = easeByMode((localFrame - k0.frame) / span, k0.interpolation);
+      rootOffsetPos = lerpVec3(k0.rootOffset!.position!, k1.rootOffset!.position!, alpha);
     }
-    if (first === -1) return { x: 0, y: 0, z: 0 };
-    if (prev === -1) return { ...getter(sorted[first])! };
-    if (next === -1) return { ...getter(sorted[last])! };
-    if (prev === next) return { ...getter(sorted[prev])! };
-    const k0 = sorted[prev];
-    const k1 = sorted[next];
-    const span = Math.max(1e-5, k1.frame - k0.frame);
-    const alpha = easeByMode((localFrame - k0.frame) / span, k0.interpolation);
-    return isRot
-      ? slerpEulerDeg(getter(k0)!, getter(k1)!, alpha)
-      : lerpVec3(getter(k0)!, getter(k1)!, alpha);
-  };
+  }
 
-  const rootOffsetPos = hasRootPos
-    ? evalOffset((k) => k.rootOffset?.position, false)
-    : { x: 0, y: 0, z: 0 };
-  const rootOffsetRot = hasRootRot
-    ? evalOffset((k) => k.rootOffset?.rotation, true)
-    : { x: 0, y: 0, z: 0 };
+  let rootOffsetRot: Vec3;
+  if (cache.rootRotIndices.length === 0) {
+    rootOffsetRot = { x: 0, y: 0, z: 0 };
+  } else {
+    findBracketInIndices(sorted, cache.rootRotIndices, localFrame, _bracket);
+    const prev = _bracket[0];
+    const next = _bracket[1];
+    if (prev === next) {
+      const r = sorted[prev].rootOffset!.rotation!;
+      rootOffsetRot = { x: r.x, y: r.y, z: r.z };
+    } else {
+      const k0 = sorted[prev];
+      const k1 = sorted[next];
+      const span = Math.max(1e-5, k1.frame - k0.frame);
+      const alpha = easeByMode((localFrame - k0.frame) / span, k0.interpolation);
+      rootOffsetRot = slerpEulerDeg(k0.rootOffset!.rotation!, k1.rootOffset!.rotation!, alpha);
+    }
+  }
 
   let facePose: FacePoseData | null = null;
-  if (hasFace) {
-    let prev = -1;
-    let next = -1;
-    let first = -1;
-    let last = -1;
-    for (let i = 0; i < sorted.length; i++) {
-      if (!sorted[i].facePose) continue;
-      if (first === -1) first = i;
-      last = i;
-      if (sorted[i].frame <= localFrame) prev = i;
-      if (sorted[i].frame >= localFrame && next === -1) next = i;
-    }
-    if (first !== -1) {
-      if (prev === -1) facePose = cloneFacePose(sorted[first].facePose!);
-      else if (next === -1) facePose = cloneFacePose(sorted[last].facePose!);
-      else if (prev === next) facePose = cloneFacePose(sorted[prev].facePose!);
-      else {
-        const k0 = sorted[prev];
-        const k1 = sorted[next];
-        const span = Math.max(1e-5, k1.frame - k0.frame);
-        const alpha = easeByMode((localFrame - k0.frame) / span, k0.interpolation);
-        facePose = blendFacePoses(k0.facePose!, k1.facePose!, alpha);
-      }
+  if (cache.faceIndices.length > 0) {
+    findBracketInIndices(sorted, cache.faceIndices, localFrame, _bracket);
+    const prev = _bracket[0];
+    const next = _bracket[1];
+    if (prev === next) {
+      facePose = cloneFacePose(sorted[prev].facePose!);
+    } else {
+      const k0 = sorted[prev];
+      const k1 = sorted[next];
+      const span = Math.max(1e-5, k1.frame - k0.frame);
+      const alpha = easeByMode((localFrame - k0.frame) / span, k0.interpolation);
+      facePose = blendFacePoses(k0.facePose!, k1.facePose!, alpha);
     }
   }
 
@@ -227,18 +405,20 @@ export function blendTwoEvaluatedPoses(
   alpha: number,
 ): EvaluatedClipPose {
   const t = Math.max(0, Math.min(1, alpha));
-  const boneNames = new Set([...Object.keys(a.bonePoses), ...Object.keys(b.bonePoses)]);
   const bonePoses: Record<string, BoneTransformData> = {};
+  const bonesA = a.bonePoses;
+  const bonesB = b.bonePoses;
 
-  for (const boneName of boneNames) {
-    const pA = a.bonePoses[boneName];
-    const pB = b.bonePoses[boneName];
-    if (pA && pB) {
-      bonePoses[boneName] = interpolateBoneTransforms(pA, pB, t, 'linear');
-    } else if (pA) {
-      bonePoses[boneName] = pA;
-    } else if (pB) {
-      bonePoses[boneName] = pB;
+  for (const boneName in bonesA) {
+    if (!Object.prototype.hasOwnProperty.call(bonesA, boneName)) continue;
+    const pA = bonesA[boneName];
+    const pB = bonesB[boneName];
+    bonePoses[boneName] = pB ? interpolateBoneTransforms(pA, pB, t, 'linear') : pA;
+  }
+  for (const boneName in bonesB) {
+    if (!Object.prototype.hasOwnProperty.call(bonesB, boneName)) continue;
+    if (!(boneName in bonesA)) {
+      bonePoses[boneName] = bonesB[boneName];
     }
   }
 
@@ -269,32 +449,34 @@ export function evaluateClipLayersAtFrame(
 ): EvaluatedClipPose | null {
   if (!layers || layers.length === 0) return null;
 
-  const active: Array<{ pose: EvaluatedClipPose; weight: number }> = [];
-  for (const layer of layers) {
+  let accumPose: EvaluatedClipPose | null = null;
+  let accumWeight = 0;
+
+  for (let i = 0; i < layers.length; i++) {
+    const layer = layers[i];
     const w = computeLayerWeightAtFrame(layer, frame);
     if (w <= 1e-4) continue;
-    const clip = clips.find((c) => c.id === layer.clipId);
+    let clip: AnimationClipAsset | undefined;
+    for (let c = 0; c < clips.length; c++) {
+      if (clips[c].id === layer.clipId) {
+        clip = clips[c];
+        break;
+      }
+    }
     if (!clip) continue;
     const speed = Number.isFinite(layer.speed) ? Math.max(0.1, layer.speed) : 1;
     const localFrame = (frame - layer.startFrame) * speed;
     const pose = evaluateClipAtLocalFrame(clip, localFrame, layer.loop);
-    active.push({ pose, weight: w });
-  }
 
-  if (active.length === 0) return null;
-  if (active.length === 1) return active[0].pose;
-
-  // Iterative weighted slerp blending so overlapping transitions never jump
-  let accumPose = active[0].pose;
-  let accumWeight = active[0].weight;
-
-  for (let i = 1; i < active.length; i++) {
-    const next = active[i];
-    const total = accumWeight + next.weight;
-    if (total <= 1e-5) continue;
-    const blendAlpha = next.weight / total;
-    accumPose = blendTwoEvaluatedPoses(accumPose, next.pose, blendAlpha);
-    accumWeight = total;
+    if (!accumPose) {
+      accumPose = pose;
+      accumWeight = w;
+    } else {
+      const total = accumWeight + w;
+      if (total <= 1e-5) continue;
+      accumPose = blendTwoEvaluatedPoses(accumPose, pose, w / total);
+      accumWeight = total;
+    }
   }
 
   return accumPose;
