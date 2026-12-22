@@ -21,9 +21,19 @@ import {
   IKTargetData,
   RigInfo,
   SceneObjectData,
+  SecondaryMotionPresetId,
+  SecondaryMotionRegionSettings,
+  SecondaryMotionSettings,
   Vec3,
 } from '../types/studio';
 import { DEFAULT_CHARACTER_PHYSICS_CONFIG } from '../engine/characterPhysics';
+import {
+  DEFAULT_SECONDARY_MOTION_SETTINGS,
+  SECONDARY_MOTION_PRESETS,
+  cloneSecondaryMotionSettings,
+  detectSecondaryMotionPreset,
+  resolveSecondaryMotionSettings,
+} from '../engine/secondaryMotion';
 import { HUMANOID_IK_CHAINS } from '../engine/humanoidRig';
 import { getBoneKeyframeFrames, hasBoneKeyframeAtFrame } from '../engine/animationEngine';
 import { HAND_GESTURES, isFingerBoneName } from '../engine/handGestures';
@@ -43,6 +53,7 @@ interface RigPanelProps {
   showColliders?: boolean;
   onToggleColliders?: (objectId: string) => void;
   onUpdatePhysicsConfig?: (objectId: string, config: CharacterPhysicsSettings) => void;
+  onUpdateSecondaryMotionConfig?: (objectId: string, config: SecondaryMotionSettings) => void;
   onUpdateBonePose: (objectId: string, boneName: string, pose: BoneTransformData) => void;
   onResetBone: (objectId: string, boneName: string) => void;
   onResetAllBones: (objectId: string) => void;
@@ -78,6 +89,7 @@ export function RigPanel({
   showColliders = false,
   onToggleColliders,
   onUpdatePhysicsConfig,
+  onUpdateSecondaryMotionConfig,
   onUpdateBonePose,
   onResetBone,
   onResetAllBones,
@@ -97,6 +109,8 @@ export function RigPanel({
   const [gestureSide, setGestureSide] = useState<'left' | 'right' | 'both'>('both');
   const [ikOpen, setIkOpen] = useState(false);
   const [physicsOpen, setPhysicsOpen] = useState(false);
+  const [secondaryOpen, setSecondaryOpen] = useState(false);
+  const [secondaryRegionsOpen, setSecondaryRegionsOpen] = useState(false);
   const [activeChainId, setActiveChainId] = useState<IKChainId>('rightArm');
 
   const roundedFrame = Math.round(currentFrame);
@@ -921,6 +935,271 @@ export function RigPanel({
                           DEFAULT_CHARACTER_PHYSICS_CONFIG.fingerCollisionEnabled,
                         strength: DEFAULT_CHARACTER_PHYSICS_CONFIG.strength,
                       })
+                    }
+                    className="inline-flex h-7 items-center justify-center rounded border border-[#323947] px-2 text-[11px] text-[#b5bcc9] hover:text-white"
+                  >
+                    Reset Defaults
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+        );
+      })()}
+
+      {/* Secondary Motion, Balance & Grounding Settings (Procedural Humanoid Only, Opt-In) */}
+      {isProceduralHumanoid && onUpdateSecondaryMotionConfig && (() => {
+        const sm = resolveSecondaryMotionSettings(selectedObject.secondaryMotionConfig);
+        const activePreset = detectSecondaryMotionPreset(sm);
+        const patchSm = (partial: Partial<SecondaryMotionSettings>) =>
+          onUpdateSecondaryMotionConfig(selectedObject.id, {
+            ...sm,
+            ...partial,
+            regionWeights: partial.regionWeights
+              ? { ...sm.regionWeights, ...partial.regionWeights }
+              : { ...sm.regionWeights },
+          });
+        const patchRegion = (key: keyof SecondaryMotionRegionSettings, value: number) =>
+          patchSm({ regionWeights: { ...sm.regionWeights, [key]: value } });
+
+        const presetOptions: Array<{ id: SecondaryMotionPresetId; label: string }> = [
+          { id: 'off', label: 'Off' },
+          { id: 'subtle', label: 'Subtle' },
+          { id: 'natural', label: 'Natural' },
+          { id: 'cartoony', label: 'Cartoony' },
+        ];
+
+        const regionSliders: Array<{ key: keyof SecondaryMotionRegionSettings; label: string }> = [
+          { key: 'torso', label: 'Torso' },
+          { key: 'head', label: 'Head' },
+          { key: 'shoulders', label: 'Shoulders' },
+          { key: 'arms', label: 'Arms' },
+          { key: 'hands', label: 'Hands' },
+        ];
+
+        return (
+          <section className="border-t border-[#2c313d] p-3">
+            <button
+              type="button"
+              onClick={() => setSecondaryOpen((o) => !o)}
+              className="flex w-full items-center justify-between text-left text-xs font-semibold text-[#e2e6ee]"
+            >
+              <span className="flex items-center gap-1.5">
+                {secondaryOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5 text-[#8a93a5]" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 text-[#8a93a5]" />
+                )}
+                <span>Secondary Motion</span>
+              </span>
+              <span
+                className={`text-[10px] font-medium ${
+                  sm.enabled ? 'text-sky-400' : 'text-[#7c8596]'
+                }`}
+              >
+                {sm.enabled
+                  ? activePreset === 'custom'
+                    ? 'Custom'
+                    : activePreset.charAt(0).toUpperCase() + activePreset.slice(1)
+                  : 'Off'}
+              </span>
+            </button>
+
+            {secondaryOpen && (
+              <div className="mt-2.5 space-y-2.5 text-[11px]">
+                <label className="flex cursor-pointer items-center justify-between text-[#c5cbd6]">
+                  <span>Enable Secondary Motion</span>
+                  <input
+                    type="checkbox"
+                    checked={sm.enabled}
+                    onChange={(e) => patchSm({ enabled: e.target.checked })}
+                    className="h-3.5 w-3.5 accent-sky-500"
+                  />
+                </label>
+
+                <div className="grid grid-cols-4 gap-1">
+                  {presetOptions.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() =>
+                        onUpdateSecondaryMotionConfig(
+                          selectedObject.id,
+                          cloneSecondaryMotionSettings(SECONDARY_MOTION_PRESETS[opt.id]),
+                        )
+                      }
+                      className={`h-7 rounded border px-1 text-[10px] font-medium transition-colors ${
+                        activePreset === opt.id
+                          ? 'border-sky-500 bg-sky-500/20 text-sky-200'
+                          : 'border-[#323947] bg-[#1e222b] text-[#aeb6c5] hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div
+                  className={
+                    sm.enabled ? 'space-y-2' : 'pointer-events-none space-y-2 opacity-45'
+                  }
+                >
+                  <label className="flex cursor-pointer items-center justify-between text-[#c5cbd6]">
+                    <span>Foot Grounding</span>
+                    <input
+                      type="checkbox"
+                      checked={sm.groundingEnabled}
+                      onChange={(e) => patchSm({ groundingEnabled: e.target.checked })}
+                      className="h-3.5 w-3.5 accent-sky-500"
+                    />
+                  </label>
+
+                  <div>
+                    <div className="mb-0.5 flex items-center justify-between text-[#96a0b2]">
+                      <span>Balance</span>
+                      <span className="font-mono-num text-[#e2e6ee]">
+                        {Math.round(sm.balanceStrength * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={sm.balanceStrength}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        patchSm({ balanceEnabled: v > 0.001, balanceStrength: v });
+                      }}
+                      aria-label="Balance strength"
+                      className="h-1.5 w-full cursor-pointer accent-sky-500"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="mb-0.5 flex items-center justify-between text-[#96a0b2]">
+                      <span>Gravity</span>
+                      <span className="font-mono-num text-[#e2e6ee]">
+                        {Math.round(sm.gravityStrength * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={sm.gravityStrength}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        patchSm({ gravityEnabled: v > 0.001, gravityStrength: v });
+                      }}
+                      aria-label="Gravity strength"
+                      className="h-1.5 w-full cursor-pointer accent-sky-500"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="mb-0.5 flex items-center justify-between text-[#96a0b2]">
+                      <span>Inertia</span>
+                      <span className="font-mono-num text-[#e2e6ee]">
+                        {Math.round(sm.inertiaStrength * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={sm.inertiaStrength}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        patchSm({ inertiaEnabled: v > 0.001, inertiaStrength: v });
+                      }}
+                      aria-label="Inertia strength"
+                      className="h-1.5 w-full cursor-pointer accent-sky-500"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="mb-0.5 flex items-center justify-between text-[#96a0b2]">
+                      <span>Follow-Through</span>
+                      <span className="font-mono-num text-[#e2e6ee]">
+                        {Math.round(sm.secondaryStrength * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={sm.secondaryStrength}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        patchSm({ secondaryEnabled: v > 0.001, secondaryStrength: v });
+                      }}
+                      aria-label="Secondary motion strength"
+                      className="h-1.5 w-full cursor-pointer accent-sky-500"
+                    />
+                  </div>
+
+                  <label className="flex cursor-pointer items-center justify-between text-[#c5cbd6]">
+                    <span>Finger Relaxation</span>
+                    <input
+                      type="checkbox"
+                      checked={sm.fingerRelaxEnabled}
+                      onChange={(e) => patchSm({ fingerRelaxEnabled: e.target.checked })}
+                      className="h-3.5 w-3.5 accent-sky-500"
+                    />
+                  </label>
+
+                  <div className="rounded border border-[#2c313d] bg-[#191d25] p-2">
+                    <button
+                      type="button"
+                      onClick={() => setSecondaryRegionsOpen((o) => !o)}
+                      className="flex w-full items-center justify-between text-left text-[11px] font-medium text-[#c5cbd6]"
+                    >
+                      <span>Region Strengths</span>
+                      {secondaryRegionsOpen ? (
+                        <ChevronDown className="h-3 w-3 text-[#8a93a5]" />
+                      ) : (
+                        <ChevronRight className="h-3 w-3 text-[#8a93a5]" />
+                      )}
+                    </button>
+                    {secondaryRegionsOpen && (
+                      <div className="mt-2 space-y-1.5">
+                        {regionSliders.map(({ key, label }) => (
+                          <div key={key}>
+                            <div className="mb-0.5 flex items-center justify-between text-[10px] text-[#96a0b2]">
+                              <span>{label}</span>
+                              <span className="font-mono-num text-[#e2e6ee]">
+                                {Math.round(sm.regionWeights[key] * 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={1}
+                              step={0.05}
+                              value={sm.regionWeights[key]}
+                              onChange={(e) => patchRegion(key, parseFloat(e.target.value))}
+                              aria-label={`${label} secondary motion strength`}
+                              className="h-1.5 w-full cursor-pointer accent-sky-500"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSecondaryMotionConfig(
+                        selectedObject.id,
+                        cloneSecondaryMotionSettings(DEFAULT_SECONDARY_MOTION_SETTINGS),
+                      )
                     }
                     className="inline-flex h-7 items-center justify-center rounded border border-[#323947] px-2 text-[11px] text-[#b5bcc9] hover:text-white"
                   >

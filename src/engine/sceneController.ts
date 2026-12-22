@@ -53,6 +53,17 @@ import {
   invalidateCharacterPhysicsProfile,
   solveCharacterConstraints,
 } from './characterPhysics';
+import {
+  SecondaryMotionProfile,
+  SecondaryMotionState,
+  applyBalanceAndGrounding,
+  createSecondaryMotionState,
+  getSecondaryMotionProfile,
+  invalidateSecondaryMotionProfile,
+  resetSecondaryMotionState,
+  resolveSecondaryMotionSettings,
+  solveSecondaryMotionAtTime,
+} from './secondaryMotion';
 import { HUMANOID_IK_CHAINS } from './humanoidRig';
 import {
   applyFacePoseToHumanoid,
@@ -92,6 +103,28 @@ export interface SceneControllerCallbacks {
   onAssetLoadError?: (objectId: string, objectName: string, reason: string) => void;
 }
 
+export type TimelineEvalMode = 'play' | 'scrub' | 'pause' | 'seek' | 'pose';
+
+export interface TimelineEvalOptions {
+  mode?: TimelineEvalMode;
+  playbackSpeed?: number;
+  /** Optional pose lookup used ONLY during scrub/seek for deterministic bounded pre-roll */
+  poseEvaluator?: (
+    objectId: string,
+    sampleTimeSec: number,
+  ) => Record<string, BoneTransformData> | null;
+}
+
+interface PhysicsPassContext {
+  mode: TimelineEvalMode;
+  timeSec: number;
+  isDirectManipulation?: boolean;
+  poseEvaluator?: (
+    objectId: string,
+    sampleTimeSec: number,
+  ) => Record<string, BoneTransformData> | null;
+}
+
 interface ManagedEntry {
   data: SceneObjectData;
   root: THREE.Group;
@@ -105,6 +138,8 @@ interface ManagedEntry {
   physicsProfile: CharacterPhysicsProfile | null;
   physicsState: PhysicsSolverState | null;
   physicsOverlay: PhysicsDebugOverlayHandle | null;
+  secondaryProfile: SecondaryMotionProfile | null;
+  secondaryState: SecondaryMotionState | null;
   lastPhysicsDragMs?: number;
   ikMarkers: Map<IKChainId, THREE.Mesh>;
   ikPoleMarkers: Map<IKChainId, THREE.Mesh>;
@@ -414,7 +449,11 @@ export class SceneController {
               this.callbacks.onIKHandleChange?.(this.selectedId, chainId, role, localPos, true);
             }
           } else if (this.selectedBoneName && entry.rig) {
-            this.applyEntryPhysics(entry, true);
+            this.applyEntryPhysics(entry, true, {
+              mode: 'pose',
+              timeSec: this.currentTimelineSeconds,
+              isDirectManipulation: true,
+            });
             entry.root.updateMatrixWorld(true);
             entry.boneOverlay?.update();
             entry.coordOverlay?.update();
@@ -488,7 +527,11 @@ export class SceneController {
           const lastMs = entry.lastPhysicsDragMs ?? 0;
           if (nowMs - lastMs >= 16) {
             entry.lastPhysicsDragMs = nowMs;
-            this.applyEntryPhysics(entry, false);
+            this.applyEntryPhysics(entry, false, {
+              mode: 'pose',
+              timeSec: this.currentTimelineSeconds,
+              isDirectManipulation: true,
+            });
           }
           entry.root.updateMatrixWorld(true);
           entry.boneOverlay?.update();
@@ -733,7 +776,11 @@ export class SceneController {
     };
     entry.lastPoseSource = 'ik';
     solveChainOnRig(entry.root, entry.rig, chainId, nextCfg, false);
-    this.applyEntryPhysics(entry, true);
+    this.applyEntryPhysics(entry, true, {
+      mode: 'pose',
+      timeSec: this.currentTimelineSeconds,
+      isDirectManipulation: true,
+    });
     entry.root.updateMatrixWorld(true);
     entry.boneOverlay?.update();
     entry.coordOverlay?.update();
@@ -741,10 +788,51 @@ export class SceneController {
   }
 
   /**
+   * Applies base manual + IK + supplied animated bone poses without running physics.
+   * Used exclusively by bounded scrub pre-roll so secondary-motion history is sampled cleanly.
+   */
+  private applyAuthoredBasePoseOnly(
+    entry: ManagedEntry,
+    animatedOverride: Record<string, BoneTransformData> | null,
+  ): void {
+    if (!entry.rig) return;
+    this.resetEntryBonesToRest(entry);
+    if (entry.data.bonePoses && Object.keys(entry.data.bonePoses).length > 0) {
+      for (const [boneName, pose] of Object.entries(entry.data.bonePoses)) {
+        this.applySingleBonePose(entry, boneName, pose);
+      }
+    }
+    if (entry.rig.info.kind === 'humanoid_procedural' && entry.data.ikTargets) {
+      entry.root.updateMatrixWorld(true);
+      for (const [chainId, cfg] of Object.entries(entry.data.ikTargets) as Array<
+        [IKChainId, IKTargetData | undefined]
+      >) {
+        if (cfg?.enabled) {
+          solveChainOnRig(entry.root, entry.rig, chainId, cfg, false);
+        }
+      }
+    }
+    if (animatedOverride && Object.keys(animatedOverride).length > 0) {
+      for (const [boneName, pose] of Object.entries(animatedOverride)) {
+        this.applySingleBonePose(entry, boneName, pose);
+      }
+    }
+    entry.root.updateMatrixWorld(true);
+  }
+
+  /**
    * Single authoritative physics & constraint evaluation point for procedural humanoids.
+   * Pipeline order:
+   *   1. V0.9 Balance & analytical foot grounding (opt-in, airborne-jump safe)
+   *   2. V0.9 Gravity, inertia & damped secondary motion (opt-in, non-destructive)
+   *   3. V0.8 Collision & joint-limit solver (final authority)
    * Immediately returns without touching bones for imported GLB/GLTF skeletons.
    */
-  private applyEntryPhysics(entry: ManagedEntry, allowOverlayUpdate = true): void {
+  private applyEntryPhysics(
+    entry: ManagedEntry,
+    allowOverlayUpdate = true,
+    context?: PhysicsPassContext,
+  ): void {
     if (!entry.rig || entry.rig.info.kind !== 'humanoid_procedural') return;
     if (!entry.physicsProfile) {
       entry.physicsProfile = getCharacterPhysicsProfile(entry.root, entry.rig);
@@ -752,6 +840,74 @@ export class SceneController {
     if (!entry.physicsState) {
       entry.physicsState = createPhysicsSolverState();
     }
+
+    const smSettings = entry.data.secondaryMotionConfig;
+    if (smSettings?.enabled) {
+      if (!entry.secondaryProfile) {
+        entry.secondaryProfile = getSecondaryMotionProfile(entry.root, entry.rig);
+      }
+      if (!entry.secondaryState) {
+        entry.secondaryState = createSecondaryMotionState();
+      }
+
+      const mode: TimelineEvalMode = context?.mode ?? 'play';
+      const timeSec = context?.timeSec ?? this.currentTimelineSeconds;
+      const isDirect = Boolean(context?.isDirectManipulation || mode === 'pose');
+      const resolved = resolveSecondaryMotionSettings(smSettings);
+
+      // Step 4A: Stage A balance weight-shift & analytical grounding (skipped laterally while dragging)
+      applyBalanceAndGrounding(
+        entry.root,
+        entry.rig,
+        entry.secondaryProfile,
+        resolved,
+        entry.secondaryState,
+        isDirect ? 0.0 : 1.0,
+        entry.root.position.y,
+      );
+
+      // Step 4B: Stage B gravity, inertia & hierarchical secondary springs
+      const isScrubLike = mode === 'scrub' || mode === 'seek';
+      const poseEvaluatorFn =
+        isScrubLike && context?.poseEvaluator
+          ? (sampleTimeSec: number) => {
+              const sampleBones = context.poseEvaluator!(entry.data.id, sampleTimeSec);
+              this.applyAuthoredBasePoseOnly(entry, sampleBones);
+            }
+          : undefined;
+
+      solveSecondaryMotionAtTime(
+        entry.root,
+        entry.rig,
+        entry.secondaryProfile,
+        isDirect
+          ? {
+              ...resolved,
+              inertiaEnabled: false,
+              secondaryEnabled: false,
+              fingerRelaxEnabled: false,
+              gravityStrength: resolved.gravityStrength * 0.25,
+            }
+          : {
+              ...resolved,
+              scrubPrerollSteps: mode === 'scrub' ? 12 : 16,
+            },
+        entry.secondaryState,
+        {
+          timeSec,
+          mode: isDirect ? 'reset' : isScrubLike ? 'scrub' : 'play',
+          poseEvaluator: poseEvaluatorFn,
+          applyToBones: true,
+        },
+      );
+    } else if (
+      entry.secondaryState &&
+      (entry.secondaryState.initialized || entry.secondaryState.hasAppliedAtCurrentTime)
+    ) {
+      resetSecondaryMotionState(entry.secondaryState);
+    }
+
+    // Step 5: V0.8 collision & joint-limit solver ALWAYS runs last as final authority
     solveCharacterConstraints(
       entry.root,
       entry.rig,
@@ -952,6 +1108,7 @@ export class SceneController {
   private composeEntryPose(
     entry: ManagedEntry,
     animatedOverride: Record<string, BoneTransformData> | null,
+    physicsContext?: PhysicsPassContext,
   ): void {
     if (!entry.rig) return;
     // Let active GLTF embedded clips drive bones unimpeded
@@ -994,10 +1151,11 @@ export class SceneController {
       poseSource = 'clip';
     }
 
-    // 4. Authoritative unified physics & collision constraint solve after manual/IK/clip evaluation
+    // 4 & 5. Authoritative V0.9 secondary motion + V0.8 collision & joint-limit solve
     entry.lastPoseSource = poseSource;
-    this.applyEntryPhysics(entry, true);
+    this.applyEntryPhysics(entry, true, physicsContext);
 
+    // 6. Facial animation, morphs, gaze & diagnostic overlays
     this.applyEntryFaceAndMorphs(
       entry,
       entry.lastAnimatedFacePose,
@@ -1140,6 +1298,16 @@ export class SceneController {
           entry.coordOverlay.dispose();
           entry.coordOverlay = null;
         }
+        if (entry.physicsOverlay) {
+          entry.physicsOverlay.dispose();
+          entry.physicsOverlay = null;
+        }
+        invalidateCharacterPhysicsProfile(entry.root);
+        invalidateSecondaryMotionProfile(entry.root);
+        entry.physicsProfile = null;
+        entry.physicsState = null;
+        entry.secondaryProfile = null;
+        entry.secondaryState = null;
         this.disposeEntryIKMarkers(entry);
         if (entry.mixer) {
           entry.mixer.stopAllAction();
@@ -1167,6 +1335,7 @@ export class SceneController {
         const prevGaze = existing.data.gazeTarget;
         const prevProportions = existing.data.proportions;
         const prevPhysics = existing.data.physicsConfig;
+        const prevSecondary = existing.data.secondaryMotionConfig;
 
         // V0.5: Rebuild procedural humanoid geometry & skeleton live when proportions change
         if (
@@ -1190,6 +1359,9 @@ export class SceneController {
             existing.physicsOverlay = null;
           }
           invalidateCharacterPhysicsProfile(existing.root);
+          invalidateSecondaryMotionProfile(existing.root);
+          existing.secondaryProfile = null;
+          existing.secondaryState = null;
           this.disposeEntryIKMarkers(existing);
           this.scene.remove(existing.root);
           disposeObjectSubtree(existing.root);
@@ -1210,7 +1382,10 @@ export class SceneController {
             mounted.lastAnimatedFacePose = savedAnimFace;
             mounted.lastAnimatedMorphWeights = savedAnimMorphs;
             if (mounted.rig) {
-              this.composeEntryPose(mounted, savedAnimBones);
+              this.composeEntryPose(mounted, savedAnimBones, {
+                mode: 'seek',
+                timeSec: this.currentTimelineSeconds,
+              });
             }
             this.applyEntryFaceAndMorphs(mounted, savedAnimFace, savedAnimMorphs);
           }
@@ -1236,13 +1411,24 @@ export class SceneController {
           this.syncEmbeddedClip(existing);
         }
         if (
+          prevSecondary !== objData.secondaryMotionConfig &&
+          existing.secondaryState &&
+          !objData.secondaryMotionConfig?.enabled
+        ) {
+          resetSecondaryMotionState(existing.secondaryState);
+        }
+        if (
           !this.isDraggingGizmo &&
           existing.rig &&
           (prevPoses !== objData.bonePoses ||
             prevIK !== objData.ikTargets ||
-            prevPhysics !== objData.physicsConfig)
+            prevPhysics !== objData.physicsConfig ||
+            prevSecondary !== objData.secondaryMotionConfig)
         ) {
-          this.composeEntryPose(existing, existing.lastAnimatedBonePoses);
+          this.composeEntryPose(existing, existing.lastAnimatedBonePoses, {
+            mode: prevSecondary !== objData.secondaryMotionConfig ? 'seek' : 'pause',
+            timeSec: this.currentTimelineSeconds,
+          });
         } else if (existing.boneOverlay && prevShowSkel !== objData.showSkeleton) {
           existing.boneOverlay.update();
           this.syncEntryIKMarkers(existing);
@@ -1384,6 +1570,8 @@ export class SceneController {
     let physicsProfile: CharacterPhysicsProfile | null = null;
     let physicsState: PhysicsSolverState | null = null;
     let physicsOverlay: PhysicsDebugOverlayHandle | null = null;
+    let secondaryProfile: SecondaryMotionProfile | null = null;
+    let secondaryState: SecondaryMotionState | null = null;
     if (rig) {
       boneOverlay = createBoneOverlay(objData.id, root, rig);
       boneOverlay.group.visible = Boolean(objData.showSkeleton);
@@ -1394,6 +1582,8 @@ export class SceneController {
       if (rig.info.kind === 'humanoid_procedural') {
         physicsProfile = getCharacterPhysicsProfile(root, rig);
         physicsState = createPhysicsSolverState();
+        secondaryProfile = getSecondaryMotionProfile(root, rig);
+        secondaryState = createSecondaryMotionState();
         physicsOverlay = createPhysicsDebugOverlay(root, rig, physicsProfile);
         physicsOverlay.group.visible = false;
         root.add(physicsOverlay.group);
@@ -1413,6 +1603,8 @@ export class SceneController {
       physicsProfile,
       physicsState,
       physicsOverlay,
+      secondaryProfile,
+      secondaryState,
       ikMarkers: new Map(),
       ikPoleMarkers: new Map(),
       lastAnimatedBonePoses: null,
@@ -1423,7 +1615,10 @@ export class SceneController {
     this.syncEmbeddedClip(entry);
 
     if (rig) {
-      this.composeEntryPose(entry, null);
+      this.composeEntryPose(entry, null, {
+        mode: 'pause',
+        timeSec: this.currentTimelineSeconds,
+      });
       if (this.selectedId === objData.id && this.selectedBoneName) {
         entry.boneOverlay?.setHighlight(this.selectedBoneName);
       }
@@ -1477,8 +1672,10 @@ export class SceneController {
     bonePosesByObject?: Record<string, Record<string, BoneTransformData> | null>,
     facePosesByObject?: Record<string, FacePoseData | null>,
     morphWeightsByObject?: Record<string, Record<string, number> | null>,
+    options?: TimelineEvalOptions,
   ): void {
     this.currentTimelineSeconds = timeSeconds;
+    const evalMode: TimelineEvalMode = options?.mode ?? 'play';
 
     this.entries.forEach((entry, id) => {
       const next = transforms[id];
@@ -1519,7 +1716,11 @@ export class SceneController {
             this.activeGizmoTarget.kind === 'ikTarget' ||
             this.activeGizmoTarget.kind === 'ikPole');
         if (!isDraggingRigHandle) {
-          this.composeEntryPose(entry, animatedBones);
+          this.composeEntryPose(entry, animatedBones, {
+            mode: evalMode,
+            timeSec: timeSeconds,
+            poseEvaluator: options?.poseEvaluator,
+          });
         }
       } else {
         this.applyEntryFaceAndMorphs(
@@ -1634,7 +1835,11 @@ export class SceneController {
     if (!entry || !entry.rig || entry.rig.info.kind !== 'humanoid_procedural') return null;
     entry.lastPoseSource = 'ik';
     const solved = solveChainOnRig(entry.root, entry.rig, chainId, ikData, false);
-    this.applyEntryPhysics(entry, true);
+    this.applyEntryPhysics(entry, true, {
+      mode: 'pose',
+      timeSec: this.currentTimelineSeconds,
+      isDirectManipulation: true,
+    });
     entry.root.updateMatrixWorld(true);
     entry.boneOverlay?.update();
     entry.coordOverlay?.update();
@@ -1747,7 +1952,11 @@ export class SceneController {
     if (!entry || !entry.rig) return;
     entry.lastPoseSource = 'manual';
     this.applySingleBonePose(entry, boneName, pose);
-    this.applyEntryPhysics(entry, true);
+    this.applyEntryPhysics(entry, true, {
+      mode: 'pose',
+      timeSec: this.currentTimelineSeconds,
+      isDirectManipulation: true,
+    });
     entry.root.updateMatrixWorld(true);
     entry.boneOverlay?.update();
     entry.coordOverlay?.update();
@@ -2032,6 +2241,12 @@ export class SceneController {
         entry.physicsOverlay.dispose();
         entry.physicsOverlay = null;
       }
+      invalidateCharacterPhysicsProfile(entry.root);
+      invalidateSecondaryMotionProfile(entry.root);
+      entry.physicsProfile = null;
+      entry.physicsState = null;
+      entry.secondaryProfile = null;
+      entry.secondaryState = null;
       this.disposeEntryIKMarkers(entry);
       if (entry.mixer) entry.mixer.stopAllAction();
       this.scene.remove(entry.root);

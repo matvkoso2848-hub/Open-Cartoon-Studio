@@ -17,6 +17,7 @@ import {
   AnimationTrack,
   BoneTransformData,
   CharacterPhysicsSettings,
+  SecondaryMotionSettings,
   CharacterProportions,
   FacePoseData,
   FacialClipAsset,
@@ -73,6 +74,7 @@ interface PropertiesPanelProps {
   showColliders?: boolean;
   onToggleColliders?: (objectId: string) => void;
   onUpdatePhysicsConfig?: (objectId: string, config: CharacterPhysicsSettings) => void;
+  onUpdateSecondaryMotionConfig?: (objectId: string, config: SecondaryMotionSettings) => void;
   onUpdateBonePose: (objectId: string, boneName: string, pose: BoneTransformData) => void;
   onResetBone: (objectId: string, boneName: string) => void;
   onResetAllBones: (objectId: string) => void;
@@ -285,6 +287,7 @@ export function PropertiesPanel({
   showColliders,
   onToggleColliders,
   onUpdatePhysicsConfig,
+  onUpdateSecondaryMotionConfig,
   onUpdateBonePose,
   onResetBone,
   onResetAllBones,
@@ -456,6 +459,7 @@ export function PropertiesPanel({
           showColliders={showColliders}
           onToggleColliders={onToggleColliders}
           onUpdatePhysicsConfig={onUpdatePhysicsConfig}
+          onUpdateSecondaryMotionConfig={onUpdateSecondaryMotionConfig}
           onUpdateBonePose={onUpdateBonePose}
           onResetBone={onResetBone}
           onResetAllBones={onResetAllBones}

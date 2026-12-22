@@ -20,6 +20,7 @@ import {
   ProceduralFaceSettings,
   RigInfo,
   SceneObjectData,
+  SecondaryMotionSettings,
   StudioProject,
   TimelineConfig,
   ToastMessage,
@@ -513,6 +514,7 @@ export default function App() {
       evaluated.bonePoses,
       evaluated.facePoses,
       evaluated.morphWeights,
+      { mode: isPlayingRef.current ? 'play' : 'pause' },
     );
   }, [
     project.objects,
@@ -572,10 +574,12 @@ export default function App() {
       const fps = Math.max(1, proj.timeline.fps);
       const duration = Math.max(1, proj.timeline.duration);
 
+      let loopWrapped = false;
       floatFrame += dt * fps;
       if (floatFrame > duration) {
         if (proj.timeline.loop) {
           floatFrame = floatFrame % duration;
+          loopWrapped = true;
         } else {
           floatFrame = duration;
           const endEval = evaluateAllAtFrame(proj, duration);
@@ -585,6 +589,7 @@ export default function App() {
             endEval.bonePoses,
             endEval.facePoses,
             endEval.morphWeights,
+            { mode: 'pause' },
           );
           setCurrentFrame(duration);
           const selIdEnd = selectedIdRef.current;
@@ -604,6 +609,18 @@ export default function App() {
         evaluated.bonePoses,
         evaluated.facePoses,
         evaluated.morphWeights,
+        loopWrapped
+          ? {
+              mode: 'seek',
+              poseEvaluator: (objId, sampleTimeSec) => {
+                const rawF = sampleTimeSec * fps;
+                const sf = proj.timeline.loop
+                  ? ((rawF % duration) + duration) % duration
+                  : Math.max(0, Math.min(duration, rawF));
+                return evaluateAllAtFrame(proj, sf).bonePoses[objId] ?? null;
+              },
+            }
+          : { mode: 'play' },
       );
 
       const rounded = Math.round(floatFrame);
@@ -635,12 +652,23 @@ export default function App() {
       setCurrentFrame(clamped);
       const evaluated = evaluateAllAtFrame(proj, clamped);
       const fps = Math.max(1, proj.timeline.fps);
+      const duration = Math.max(1, proj.timeline.duration);
       controllerRef.current?.applyTimelineTransforms(
         evaluated.transforms,
         clamped / fps,
         evaluated.bonePoses,
         evaluated.facePoses,
         evaluated.morphWeights,
+        {
+          mode: 'scrub',
+          poseEvaluator: (objId, sampleTimeSec) => {
+            const rawF = sampleTimeSec * fps;
+            const sf = proj.timeline.loop
+              ? ((rawF % duration) + duration) % duration
+              : Math.max(0, Math.min(duration, rawF));
+            return evaluateAllAtFrame(proj, sf).bonePoses[objId] ?? null;
+          },
+        },
       );
 
       const selId = selectedIdRef.current;
@@ -936,6 +964,19 @@ export default function App() {
         ...prev,
         objects: prev.objects.map((o) =>
           o.id === objectId ? { ...o, physicsConfig: config } : o,
+        ),
+      }));
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  const handleUpdateSecondaryMotionConfig = useCallback(
+    (objectId: string, config: SecondaryMotionSettings) => {
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) =>
+          o.id === objectId ? { ...o, secondaryMotionConfig: config } : o,
         ),
       }));
       setHasUnsavedChanges(true);
@@ -2156,6 +2197,7 @@ export default function App() {
     showColliders: selectedObject ? Boolean(collidersByObject[selectedObject.id]) : false,
     onToggleColliders: handleToggleColliders,
     onUpdatePhysicsConfig: handleUpdatePhysicsConfig,
+    onUpdateSecondaryMotionConfig: handleUpdateSecondaryMotionConfig,
     onUpdateBonePose: handleUpdateBonePose,
     onResetBone: handleResetBone,
     onResetAllBones: handleResetAllBones,

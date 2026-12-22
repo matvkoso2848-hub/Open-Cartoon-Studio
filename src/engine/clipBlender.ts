@@ -76,9 +76,11 @@ interface CachedClipData {
   sourceFrames: number[];
   sourceInterps: InterpolationMode[];
   sourceBoneRefs: Array<Record<string, BoneTransformData> | undefined>;
+  sourceRootOffsetRefs: Array<AnimationClipKeyframe['rootOffset']>;
   sourceRootPosRefs: Array<Vec3 | undefined>;
   sourceRootRotRefs: Array<Vec3 | undefined>;
   sourceFaceRefs: Array<FacePoseData | undefined>;
+  sourceDigests: number[];
   sourceDuration: number;
   sorted: AnimationClipKeyframe[];
   boneNames: string[];
@@ -88,14 +90,77 @@ interface CachedClipData {
   faceIndices: number[];
 }
 
+function hashNum(h: number, n: number): number {
+  const q = Number.isFinite(n) ? Math.round(n * 10000) | 0 : 0x7f7f7f7f;
+  return Math.imul(h ^ q, 0x01000193) | 0;
+}
+
+function hashStr(h: number, s: string): number {
+  let out = h;
+  for (let i = 0; i < s.length; i++) {
+    out = Math.imul(out ^ s.charCodeAt(i), 0x01000193) | 0;
+  }
+  return out;
+}
+
+function computeClipKeyframeDigest(kf: AnimationClipKeyframe): number {
+  let h = 0x811c9dc5 | 0;
+  h = hashNum(h, kf.frame);
+  h = hashStr(h, kf.interpolation);
+  const bones = kf.bonePoses;
+  if (bones) {
+    let count = 0;
+    for (const name in bones) {
+      if (!Object.prototype.hasOwnProperty.call(bones, name)) continue;
+      count++;
+      h = hashStr(h, name);
+      const b = bones[name];
+      h = hashNum(h, b.rotation.x);
+      h = hashNum(h, b.rotation.y);
+      h = hashNum(h, b.rotation.z);
+      if (b.position) {
+        h = hashNum(h, b.position.x);
+        h = hashNum(h, b.position.y);
+        h = hashNum(h, b.position.z);
+      }
+    }
+    h = hashNum(h, count);
+  }
+  const ro = kf.rootOffset;
+  if (ro) {
+    if (ro.position) {
+      h = hashNum(h, ro.position.x);
+      h = hashNum(h, ro.position.y);
+      h = hashNum(h, ro.position.z);
+    }
+    if (ro.rotation) {
+      h = hashNum(h, ro.rotation.x);
+      h = hashNum(h, ro.rotation.y);
+      h = hashNum(h, ro.rotation.z);
+    }
+  }
+  const fp = kf.facePose;
+  if (fp) {
+    for (const k in fp) {
+      if (!Object.prototype.hasOwnProperty.call(fp, k)) continue;
+      const v = (fp as unknown as Record<string, unknown>)[k];
+      if (typeof v === 'number') {
+        h = hashStr(h, k);
+        h = hashNum(h, v);
+      }
+    }
+  }
+  return h;
+}
+
 const clipEvalCache = new WeakMap<AnimationClipAsset, CachedClipData>();
 let clipCacheHits = 0;
 let clipCacheMisses = 0;
 
 /**
  * Explicitly invalidates cached sorted keyframes and index tables for a clip.
- * Usually unnecessary when keyframes are replaced or modified at top-level fields,
- * since automatic validation detects array, length, frame, interpolation, and payload reference edits.
+ * Automatic validation also detects array replacements, length edits, key additions/deletions,
+ * and deep in-place mutations via a zero-allocation structural digest.
  */
 export function invalidateClipCache(clip?: AnimationClipAsset): void {
   if (clip) {
@@ -127,9 +192,11 @@ function isClipCacheValid(cached: CachedClipData, clip: AnimationClipAsset): boo
       cached.sourceFrames[i] !== k.frame ||
       cached.sourceInterps[i] !== k.interpolation ||
       cached.sourceBoneRefs[i] !== k.bonePoses ||
+      cached.sourceRootOffsetRefs[i] !== k.rootOffset ||
       cached.sourceRootPosRefs[i] !== k.rootOffset?.position ||
       cached.sourceRootRotRefs[i] !== k.rootOffset?.rotation ||
-      cached.sourceFaceRefs[i] !== k.facePose
+      cached.sourceFaceRefs[i] !== k.facePose ||
+      cached.sourceDigests[i] !== computeClipKeyframeDigest(k)
     ) {
       return false;
     }
@@ -150,9 +217,11 @@ function getOrBuildClipCache(clip: AnimationClipAsset): CachedClipData {
   const sourceFrames = new Array<number>(len);
   const sourceInterps = new Array<InterpolationMode>(len);
   const sourceBoneRefs = new Array<Record<string, BoneTransformData> | undefined>(len);
+  const sourceRootOffsetRefs = new Array<AnimationClipKeyframe['rootOffset']>(len);
   const sourceRootPosRefs = new Array<Vec3 | undefined>(len);
   const sourceRootRotRefs = new Array<Vec3 | undefined>(len);
   const sourceFaceRefs = new Array<FacePoseData | undefined>(len);
+  const sourceDigests = new Array<number>(len);
 
   let isAlreadySorted = true;
   for (let i = 0; i < len; i++) {
@@ -160,9 +229,11 @@ function getOrBuildClipCache(clip: AnimationClipAsset): CachedClipData {
     sourceFrames[i] = k.frame;
     sourceInterps[i] = k.interpolation;
     sourceBoneRefs[i] = k.bonePoses;
+    sourceRootOffsetRefs[i] = k.rootOffset;
     sourceRootPosRefs[i] = k.rootOffset?.position;
     sourceRootRotRefs[i] = k.rootOffset?.rotation;
     sourceFaceRefs[i] = k.facePose;
+    sourceDigests[i] = computeClipKeyframeDigest(k);
     if (i > 0 && k.frame < kfs[i - 1].frame) {
       isAlreadySorted = false;
     }
@@ -204,9 +275,11 @@ function getOrBuildClipCache(clip: AnimationClipAsset): CachedClipData {
     sourceFrames,
     sourceInterps,
     sourceBoneRefs,
+    sourceRootOffsetRefs,
     sourceRootPosRefs,
     sourceRootRotRefs,
     sourceFaceRefs,
+    sourceDigests,
     sourceDuration: clip.durationFrames,
     sorted,
     boneNames,

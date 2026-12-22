@@ -5,6 +5,7 @@ import {
   AnimationClipKeyframe,
   BoneTransformData,
   CURRENT_SCHEMA_VERSION,
+  CharacterPhysicsSettings,
   FacePoseData,
   FacialClipAsset,
   FacialClipKeyframe,
@@ -16,6 +17,7 @@ import {
   PhonemeKeyframe,
   ProceduralFaceSettings,
   ProjectSummary,
+  SecondaryMotionSettings,
   StoredAssetRecord,
   StudioProject,
   Vec3,
@@ -23,6 +25,7 @@ import {
 import { countTotalKeyframes } from '../engine/animationEngine';
 import { sanitizeCharacterProportions } from '../engine/characterProportions';
 import { PHONEME_ORDER, sanitizeFacePose } from '../engine/facialRig';
+import { resolveSecondaryMotionSettings } from '../engine/secondaryMotion';
 
 const DB_NAME = 'open-cartoon-studio-db';
 const DB_VERSION = 1;
@@ -445,6 +448,21 @@ function swapHumanoidIKChainKeys(
   return out;
 }
 
+function sanitizePhysicsConfig(raw: unknown): CharacterPhysicsSettings {
+  const c = (raw && typeof raw === 'object' ? raw : {}) as Partial<CharacterPhysicsSettings>;
+  const strength = Number(c.strength);
+  return {
+    enabled: typeof c.enabled === 'boolean' ? c.enabled : true,
+    collisionEnabled: typeof c.collisionEnabled === 'boolean' ? c.collisionEnabled : true,
+    jointLimitsEnabled: typeof c.jointLimitsEnabled === 'boolean' ? c.jointLimitsEnabled : true,
+    selfCollisionEnabled:
+      typeof c.selfCollisionEnabled === 'boolean' ? c.selfCollisionEnabled : true,
+    fingerCollisionEnabled:
+      typeof c.fingerCollisionEnabled === 'boolean' ? c.fingerCollisionEnabled : true,
+    strength: Number.isFinite(strength) ? Math.max(0, Math.min(1, strength)) : 1.0,
+  };
+}
+
 /**
  * Validates and migrates any saved or imported StudioProject (V1-V5 -> V6 compatible).
  * Projects with schemaVersion < 6 have procedural humanoid Left/Right bone & IK keys swapped
@@ -493,6 +511,14 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
     const faceSettings = sanitizeFaceSettings(o.faceSettings);
     const phonemeTrack = sanitizePhonemeTrack(o.phonemeTrack);
     const proportions = kind === 'humanoid' ? sanitizeCharacterProportions(o.proportions) : undefined;
+    const physicsConfig =
+      kind === 'humanoid' && o.physicsConfig && typeof o.physicsConfig === 'object'
+        ? sanitizePhysicsConfig(o.physicsConfig)
+        : undefined;
+    const secondaryMotionConfig =
+      kind === 'humanoid' && o.secondaryMotionConfig && typeof o.secondaryMotionConfig === 'object'
+        ? resolveSecondaryMotionSettings(o.secondaryMotionConfig as Partial<SecondaryMotionSettings>)
+        : undefined;
 
     safeObjects.push({
       id,
@@ -523,6 +549,8 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
       ...(faceSettings ? { faceSettings } : {}),
       ...(phonemeTrack ? { phonemeTrack } : {}),
       ...(proportions ? { proportions } : {}),
+      ...(physicsConfig ? { physicsConfig } : {}),
+      ...(secondaryMotionConfig ? { secondaryMotionConfig } : {}),
     });
   }
 

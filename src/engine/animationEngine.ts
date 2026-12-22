@@ -43,6 +43,7 @@ interface CachedTrackData {
   sourceEyeRefs: Array<Partial<FacePoseData> | undefined>;
   sourceMouthRefs: Array<Partial<FacePoseData> | undefined>;
   sourceMorphRefs: Array<Record<string, number> | undefined>;
+  sourceDigests: number[];
   sorted: Keyframe[];
   kfBones: Array<Record<string, BoneTransformData> | undefined>;
   boneNames: string[];
@@ -52,6 +53,89 @@ interface CachedTrackData {
   mouthIndices: number[];
   morphNames: string[];
   morphKeyIndices: number[][];
+}
+
+function hashNum(h: number, n: number): number {
+  const q = Number.isFinite(n) ? Math.round(n * 10000) | 0 : 0x7f7f7f7f;
+  return Math.imul(h ^ q, 0x01000193) | 0;
+}
+
+function hashStr(h: number, s: string): number {
+  let out = h;
+  for (let i = 0; i < s.length; i++) {
+    out = Math.imul(out ^ s.charCodeAt(i), 0x01000193) | 0;
+  }
+  return out;
+}
+
+function hashNumberMap(h: number, obj: Record<string, unknown> | undefined): number {
+  if (!obj) return h;
+  let out = h;
+  let count = 0;
+  for (const k in obj) {
+    if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+    const v = obj[k];
+    if (typeof v === 'number') {
+      count++;
+      out = hashStr(out, k);
+      out = hashNum(out, v);
+    }
+  }
+  return hashNum(out, count);
+}
+
+function computeTrackKeyframeDigest(kf: Keyframe): number {
+  let h = 0x811c9dc5 | 0;
+  h = hashNum(h, kf.frame);
+  h = hashStr(h, kf.interpolation);
+  const t = kf.transform;
+  h = hashNum(h, t.position.x);
+  h = hashNum(h, t.position.y);
+  h = hashNum(h, t.position.z);
+  h = hashNum(h, t.rotation.x);
+  h = hashNum(h, t.rotation.y);
+  h = hashNum(h, t.rotation.z);
+  h = hashNum(h, t.scale.x);
+  h = hashNum(h, t.scale.y);
+  h = hashNum(h, t.scale.z);
+  const bp = kf.bonePoses;
+  if (bp) {
+    let count = 0;
+    for (const name in bp) {
+      if (!Object.prototype.hasOwnProperty.call(bp, name)) continue;
+      count++;
+      h = hashStr(h, name);
+      const b = bp[name];
+      h = hashNum(h, b.rotation.x);
+      h = hashNum(h, b.rotation.y);
+      h = hashNum(h, b.rotation.z);
+      if (b.position) {
+        h = hashNum(h, b.position.x);
+        h = hashNum(h, b.position.y);
+        h = hashNum(h, b.position.z);
+      }
+    }
+    h = hashNum(h, count);
+  }
+  const rp = kf.rigPose;
+  if (rp) {
+    let count = 0;
+    for (const name in rp) {
+      if (!Object.prototype.hasOwnProperty.call(rp, name)) continue;
+      count++;
+      h = hashStr(h, name);
+      const r = rp[name];
+      h = hashNum(h, r.x);
+      h = hashNum(h, r.y);
+      h = hashNum(h, r.z);
+    }
+    h = hashNum(h, count);
+  }
+  h = hashNumberMap(h, kf.facePose as unknown as Record<string, unknown> | undefined);
+  h = hashNumberMap(h, kf.eyePose as unknown as Record<string, unknown> | undefined);
+  h = hashNumberMap(h, kf.mouthPose as unknown as Record<string, unknown> | undefined);
+  h = hashNumberMap(h, kf.morphWeights);
+  return h;
 }
 
 const trackEvalCache = new WeakMap<AnimationTrack, CachedTrackData>();
@@ -130,7 +214,8 @@ function isTrackCacheValid(cached: CachedTrackData, track: AnimationTrack): bool
       cached.sourceFaceRefs[i] !== k.facePose ||
       cached.sourceEyeRefs[i] !== k.eyePose ||
       cached.sourceMouthRefs[i] !== k.mouthPose ||
-      cached.sourceMorphRefs[i] !== k.morphWeights
+      cached.sourceMorphRefs[i] !== k.morphWeights ||
+      cached.sourceDigests[i] !== computeTrackKeyframeDigest(k)
     ) {
       return false;
     }
@@ -157,6 +242,7 @@ function getOrBuildTrackCache(track: AnimationTrack): CachedTrackData {
   const sourceEyeRefs = new Array<Partial<FacePoseData> | undefined>(len);
   const sourceMouthRefs = new Array<Partial<FacePoseData> | undefined>(len);
   const sourceMorphRefs = new Array<Record<string, number> | undefined>(len);
+  const sourceDigests = new Array<number>(len);
 
   let isAlreadySorted = true;
   for (let i = 0; i < len; i++) {
@@ -170,6 +256,7 @@ function getOrBuildTrackCache(track: AnimationTrack): CachedTrackData {
     sourceEyeRefs[i] = k.eyePose;
     sourceMouthRefs[i] = k.mouthPose;
     sourceMorphRefs[i] = k.morphWeights;
+    sourceDigests[i] = computeTrackKeyframeDigest(k);
     if (i > 0 && k.frame < kfs[i - 1].frame) {
       isAlreadySorted = false;
     }
@@ -235,6 +322,7 @@ function getOrBuildTrackCache(track: AnimationTrack): CachedTrackData {
     sourceEyeRefs,
     sourceMouthRefs,
     sourceMorphRefs,
+    sourceDigests,
     sorted,
     kfBones,
     boneNames,

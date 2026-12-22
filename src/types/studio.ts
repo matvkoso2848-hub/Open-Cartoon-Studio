@@ -340,6 +340,8 @@ export interface SceneObjectData {
   proportions?: CharacterProportions;
   /** Optional per-character physics & collision solver settings (Version 0.8 Stage C) */
   physicsConfig?: CharacterPhysicsSettings;
+  /** Optional opt-in secondary motion, balance & grounding settings (Version 0.9 Stage C) */
+  secondaryMotionConfig?: SecondaryMotionSettings;
 }
 
 export interface CharacterPhysicsSettings {
@@ -349,6 +351,33 @@ export interface CharacterPhysicsSettings {
   selfCollisionEnabled: boolean;
   fingerCollisionEnabled: boolean;
   strength: number;
+}
+
+export type SecondaryMotionPresetId = 'off' | 'subtle' | 'natural' | 'cartoony';
+
+export interface SecondaryMotionRegionSettings {
+  torso: number;
+  head: number;
+  shoulders: number;
+  arms: number;
+  hands: number;
+}
+
+export interface SecondaryMotionSettings {
+  enabled: boolean;
+  balanceEnabled: boolean;
+  balanceStrength: number;
+  groundingEnabled: boolean;
+  groundingStrength: number;
+  gravityEnabled: boolean;
+  gravityStrength: number;
+  inertiaEnabled: boolean;
+  inertiaStrength: number;
+  secondaryEnabled: boolean;
+  secondaryStrength: number;
+  fingerRelaxEnabled: boolean;
+  fingerRelaxStrength: number;
+  regionWeights: SecondaryMotionRegionSettings;
 }
 
 /**
