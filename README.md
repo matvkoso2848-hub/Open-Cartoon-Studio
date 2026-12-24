@@ -46,4 +46,5 @@ bun install
 
 ## License
 
-No open-source license file has been added yet. Confirm the intended license (e.g., MIT, Apache-2.0, GPL-3.0) before distributing or publishing source derivatives.
+Open Cartoon Studio is released under the [MIT License](./LICENSE).
+
