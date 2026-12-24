@@ -3,9 +3,11 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  ExternalLink,
   Film,
   Loader2,
   RotateCcw,
+  Share2,
   VolumeX,
   X,
 } from 'lucide-react';
@@ -13,7 +15,14 @@ import { StudioProject } from '../types/studio';
 import { BlendPreviewConfig } from '../engine/frameEvaluator';
 import { SceneController } from '../engine/sceneController';
 import { CodecProbeResult, probeVideoExportSupport } from '../export/codecSupport';
-import { ExportAbortedError, downloadVideoBlob } from '../export/videoEncoder';
+import {
+  ExportAbortedError,
+  VideoDownloadResource,
+  canShareVideoResource,
+  createVideoDownloadResource,
+  detectEmbeddedPreviewContext,
+  shareVideoResource,
+} from '../export/videoEncoder';
 import { runDeterministicVideoExport } from '../export/videoExporter';
 import {
   EXPORT_FRAME_RATES,
@@ -69,15 +78,48 @@ export function VideoExportModal({
   const [isExporting, setIsExporting] = useState(false);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [result, setResult] = useState<ExportResult | null>(null);
+  const [downloadResource, setDownloadResource] = useState<VideoDownloadResource | null>(null);
+  const [downloadStatus, setDownloadStatus] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [downloadCooldown, setDownloadCooldown] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [useRealtimeFallback, setUseRealtimeFallback] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const resourceRef = useRef<VideoDownloadResource | null>(null);
+  const downloadLockRef = useRef(false);
+  const cooldownTimerRef = useRef<number | null>(null);
   const isMobile = controller?.isMobileViewport() ?? false;
+  const isEmbeddedPreview = useMemo(() => detectEmbeddedPreviewContext(), []);
 
-  // Reset range defaults when modal opens on a new/resized timeline
+  const releaseDownloadResource = () => {
+    if (resourceRef.current) {
+      resourceRef.current.revoke();
+      resourceRef.current = null;
+    }
+    setDownloadResource(null);
+    setDownloadStatus(null);
+    setDownloadError(null);
+    setPreviewError(null);
+    setDownloadCooldown(false);
+    downloadLockRef.current = false;
+    if (cooldownTimerRef.current !== null) {
+      window.clearTimeout(cooldownTimerRef.current);
+      cooldownTimerRef.current = null;
+    }
+  };
+
+  // Reset range defaults when modal opens; revoke previous Blob URL whenever modal closes
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      releaseDownloadResource();
+      setResult(null);
+      setProgress(null);
+      setErrorMessage(null);
+      return;
+    }
     setSettings((prev) => {
       const maxEnd = Math.max(1, Math.round(project.timeline.duration));
       if (prev.rangeMode === 'full') {
@@ -89,16 +131,14 @@ export function VideoExportModal({
         endFrame: Math.max(1, Math.min(maxEnd, prev.endFrame)),
       };
     });
-    setResult(null);
-    setErrorMessage(null);
-    setProgress(null);
     setUseRealtimeFallback(false);
   }, [open, project.timeline.duration]);
 
-  // Abort cleanly if modal unmounts while running
+  // Abort and release Blob URL cleanly if modal unmounts
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      releaseDownloadResource();
     };
   }, []);
 
@@ -140,6 +180,11 @@ export function VideoExportModal({
     };
   }, [open, settings.container, settings.quality, plan.valid, plan.width, plan.height, plan.fps]);
 
+  const canShare = useMemo(() => {
+    if (!downloadResource) return false;
+    return canShareVideoResource(downloadResource.extension, downloadResource.mimeType);
+  }, [downloadResource]);
+
   if (!open) return null;
 
   const activeCodec =
@@ -170,6 +215,7 @@ export function VideoExportModal({
   const handleStartExport = async () => {
     if (!controller || !activeCodec || isExporting || !plan.valid) return;
     onPausePlayback();
+    releaseDownloadResource();
     setResult(null);
     setErrorMessage(null);
     setIsExporting(true);
@@ -191,10 +237,20 @@ export function VideoExportModal({
         onRestoreFrame,
         onProgress: (p) => setProgress(p),
       });
+      const nextResource = createVideoDownloadResource(
+        exportResult.blob,
+        exportResult.fileName,
+        exportResult.codec.extension,
+      );
+      if (resourceRef.current) {
+        resourceRef.current.revoke();
+      }
+      resourceRef.current = nextResource;
+      setDownloadResource(nextResource);
       setResult(exportResult);
       onNotify?.(
         'success',
-        `Exported ${exportResult.fileName} (${formatByteSize(exportResult.byteSize)}).`,
+        `Exported ${nextResource.fileName} (${formatByteSize(nextResource.byteSize)}).`,
       );
     } catch (err) {
       if (err instanceof ExportAbortedError) {
@@ -218,13 +274,58 @@ export function VideoExportModal({
     }
   };
 
-  const handleDownload = () => {
-    if (!result) return;
-    downloadVideoBlob(result.blob, result.fileName);
+  const handleDownloadAnchorClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!downloadResource || downloadResource.isRevoked()) {
+      e.preventDefault();
+      setDownloadError('The download link is no longer valid. Please export the video again.');
+      return;
+    }
+    if (downloadLockRef.current) {
+      // Prevent accidental duplicate downloads from rapid double-taps on touchscreens
+      e.preventDefault();
+      return;
+    }
+    downloadLockRef.current = true;
+    setDownloadCooldown(true);
+    setDownloadError(null);
+    setDownloadStatus(
+      isEmbeddedPreview
+        ? `Requested download of ${downloadResource.fileName}. If the preview blocks downloads, use Share/Save, Open Video, or the video menu (⋮) below.`
+        : `Download requested for ${downloadResource.fileName}. Check your browser Downloads folder.`,
+    );
+    if (cooldownTimerRef.current !== null) {
+      window.clearTimeout(cooldownTimerRef.current);
+    }
+    cooldownTimerRef.current = window.setTimeout(() => {
+      downloadLockRef.current = false;
+      setDownloadCooldown(false);
+      cooldownTimerRef.current = null;
+    }, 1200);
+  };
+
+  const handleShareVideo = async () => {
+    if (!result || !downloadResource || sharing) return;
+    setSharing(true);
+    setDownloadError(null);
+    try {
+      const outcome = await shareVideoResource(result.blob, downloadResource, project.name);
+      if (outcome.status === 'shared') {
+        setDownloadStatus(`Opened share/save sheet for ${downloadResource.fileName}.`);
+      } else if (outcome.status === 'unsupported' || outcome.status === 'failed') {
+        setDownloadError(
+          outcome.message ?? 'Could not share the exported video on this device.',
+        );
+      }
+    } finally {
+      setSharing(false);
+    }
   };
 
   const handleCloseSafe = () => {
     if (isExporting) return;
+    releaseDownloadResource();
+    setResult(null);
+    setProgress(null);
     onClose();
   };
 
@@ -312,36 +413,96 @@ export function VideoExportModal({
           )}
 
           {/* Completion Summary */}
-          {!isExporting && result && (
+          {!isExporting && result && downloadResource && (
             <div className="space-y-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-4">
               <div className="flex items-start gap-2.5">
                 <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-400" />
                 <div className="min-w-0 flex-1 space-y-1">
                   <p className="text-sm font-semibold text-emerald-100">Video export ready</p>
                   <p className="truncate font-mono-num text-[11px] text-emerald-200/90">
-                    {result.fileName} · {result.width}×{result.height} · {result.fps} FPS ·{' '}
-                    {formatByteSize(result.byteSize)}
+                    {downloadResource.fileName} · {result.width}×{result.height} · {result.fps} FPS ·{' '}
+                    {formatByteSize(downloadResource.byteSize)}
                   </p>
                   <p className="text-[11px] text-emerald-200/80">
                     {result.totalFrames} frames ({result.durationSec.toFixed(2)}s) ·{' '}
-                    {result.codec.extension.toUpperCase()} / {result.codec.codecLabel} · Rendered in{' '}
+                    {downloadResource.extension.toUpperCase()} / {result.codec.codecLabel} · Rendered in{' '}
                     {formatDurationMs(result.elapsedMs)}
                     {result.codec.mode === 'mediarecorder-realtime' ? ' (real-time fallback)' : ''}
                   </p>
                 </div>
               </div>
-              <div className="flex flex-wrap gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={handleDownload}
-                  className="inline-flex h-10 flex-1 items-center justify-center gap-2 rounded bg-emerald-500 px-4 text-xs font-semibold text-[#101413] hover:bg-emerald-400 sm:h-9 sm:flex-initial"
+
+              {/* Inline preview lets users inspect output and use native player download menus if needed */}
+              <div className="overflow-hidden rounded border border-emerald-500/25 bg-black/80">
+                {previewError ? (
+                  <div className="flex items-center gap-2 p-3 text-[11px] text-amber-200">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                    <span>{previewError}</span>
+                  </div>
+                ) : (
+                  <video
+                    key={downloadResource.url}
+                    src={downloadResource.url}
+                    controls
+                    playsInline
+                    muted
+                    preload="auto"
+                    onError={() =>
+                      setPreviewError(
+                        `Inline preview could not play this .${downloadResource.extension} file here, but the export is ready to download or open below.`,
+                      )
+                    }
+                    className="max-h-48 w-full object-contain"
+                  />
+                )}
+              </div>
+
+              <div className="flex flex-wrap gap-2 pt-0.5">
+                <a
+                  href={downloadResource.url}
+                  download={downloadResource.fileName}
+                  rel="noopener noreferrer"
+                  onClick={handleDownloadAnchorClick}
+                  aria-disabled={downloadCooldown}
+                  className={`inline-flex h-10 flex-1 items-center justify-center gap-2 rounded bg-emerald-500 px-4 text-xs font-semibold text-[#101413] hover:bg-emerald-400 sm:h-9 sm:flex-initial ${
+                    downloadCooldown ? 'pointer-events-none opacity-75' : ''
+                  }`}
                 >
                   <Download className="h-4 w-4" />
-                  <span>Download {result.codec.extension.toUpperCase()}</span>
-                </button>
+                  <span>
+                    {downloadCooldown
+                      ? 'Starting...'
+                      : `Download ${downloadResource.extension.toUpperCase()}`}
+                  </span>
+                </a>
+
+                {canShare && (
+                  <button
+                    type="button"
+                    disabled={sharing}
+                    onClick={handleShareVideo}
+                    className="inline-flex h-10 items-center justify-center gap-1.5 rounded border border-emerald-400/40 bg-emerald-500/15 px-3 text-xs font-medium text-emerald-100 hover:bg-emerald-500/25 disabled:opacity-60 sm:h-9"
+                  >
+                    <Share2 className="h-3.5 w-3.5" />
+                    <span>{sharing ? 'Opening...' : 'Share / Save'}</span>
+                  </button>
+                )}
+
+                <a
+                  href={downloadResource.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-10 items-center justify-center gap-1.5 rounded border border-[#3a4252] bg-[#1a1d24]/80 px-3 text-xs font-medium text-[#e8eaee] hover:bg-[#252a35] sm:h-9"
+                  title="Open the exported video in a new tab to play or save it"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>Open Video</span>
+                </a>
+
                 <button
                   type="button"
                   onClick={() => {
+                    releaseDownloadResource();
                     setResult(null);
                     setProgress(null);
                   }}
@@ -351,6 +512,23 @@ export function VideoExportModal({
                   <span>Export Again</span>
                 </button>
               </div>
+
+              {downloadError && (
+                <div className="flex items-start gap-2 rounded border border-rose-500/40 bg-rose-500/15 p-2.5 text-[11px] text-rose-100">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                  <span>{downloadError}</span>
+                </div>
+              )}
+
+              {downloadStatus && !downloadError && (
+                <p className="text-[11px] text-emerald-100/90">{downloadStatus}</p>
+              )}
+
+              {isEmbeddedPreview && !downloadStatus && !downloadError && (
+                <p className="text-[11px] text-amber-200/90">
+                  Running inside an embedded preview frame. If Download does not save automatically, try Open Video, Share / Save (when available), or the preview player menu (⋮).
+                </p>
+              )}
             </div>
           )}
 
