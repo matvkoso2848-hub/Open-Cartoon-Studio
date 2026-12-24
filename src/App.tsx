@@ -88,6 +88,11 @@ import {
   saveAssetBinary,
   saveProject,
 } from './storage/projectStore';
+import {
+  buildPortableProjectPackage,
+  downloadPortablePackage,
+  importPortableProjectPackage,
+} from './storage/portableProject';
 import { SaveCoordinator, SaveStatus } from './storage/saveCoordinator';
 import { TopToolbar } from './components/TopToolbar';
 import { ViewportHUD } from './components/ViewportHUD';
@@ -127,8 +132,10 @@ export default function App() {
     | { kind: 'new' }
     | { kind: 'load'; projectId: string; projectName?: string }
     | { kind: 'import'; file: File }
+    | { kind: 'importPortable'; file: File }
     | null
   >(null);
+  const [portableStatusMessage, setPortableStatusMessage] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   // Version 0.2 & 0.3 Rigging, Face & Animation State
@@ -2166,6 +2173,97 @@ export default function App() {
     }
   }, [pushToast]);
 
+  const performImportPortableProject = useCallback(
+    async (file: File) => {
+      clearAutosaveTimer();
+      setPortableStatusMessage(`Preparing "${file.name}"...`);
+      try {
+        const result = await importPortableProjectPackage(file, {
+          onProgress: (p) => {
+            setPortableStatusMessage(p.phase === 'done' ? null : p.message);
+          },
+        });
+        lastSavedAssetIdsRef.current = collectProjectAssetIds(result.project);
+        setIsPlaying(false);
+        setProject(result.project);
+        setSelectedId(result.project.objects[0]?.id ?? null);
+        setSelectedBoneName(null);
+        setLiveBonePose(null);
+        setCurrentFrame(0);
+        setLivePreviewTransform(null);
+        saveCoordinatorRef.current?.reset(false);
+        setPendingReplaceAction(null);
+
+        const totalAssets = result.manifest.assets.length;
+        const assetSummary =
+          totalAssets > 0
+            ? ` with ${totalAssets} 3D model${totalAssets === 1 ? '' : 's'}`
+            : '';
+        const idNote = result.reassignedProjectId ? ' (saved as a separate copy)' : '';
+        pushToast('success', `Imported "${result.project.name}"${assetSummary}${idNote}.`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to import portable project package.';
+        pushToast('error', msg);
+      } finally {
+        setPortableStatusMessage(null);
+      }
+    },
+    [clearAutosaveTimer, pushToast],
+  );
+
+  const handleExportPortableProject = useCallback(
+    async (projectId?: string, _projectName?: string) => {
+      setPortableStatusMessage('Preparing portable project package...');
+      try {
+        let sourceProject: StudioProject;
+        if (!projectId || projectId === projectRef.current.id) {
+          if (hasUnsavedChangesRef.current) {
+            const savedOk = await persistCurrentProject(false);
+            if (!savedOk) {
+              throw new Error('Save failed. Fix storage issues before exporting a portable project.');
+            }
+          }
+          try {
+            sourceProject = await loadProject(projectRef.current.id);
+          } catch {
+            // Untouched new scenes may not have been saved to IndexedDB yet.
+            sourceProject = projectRef.current;
+          }
+        } else {
+          sourceProject = await loadProject(projectId);
+        }
+
+        const pkg = await buildPortableProjectPackage(sourceProject, {
+          onProgress: (p) => {
+            setPortableStatusMessage(p.phase === 'done' ? null : p.message);
+          },
+        });
+        downloadPortablePackage(pkg);
+        const count = pkg.manifest.assets.length;
+        const modelSummary =
+          count > 0 ? `, ${count} model${count === 1 ? '' : 's'}` : '';
+        pushToast('success', `Exported "${sourceProject.name}" (${pkg.fileName}${modelSummary}).`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to export portable project package.';
+        pushToast('error', msg);
+      } finally {
+        setPortableStatusMessage(null);
+      }
+    },
+    [persistCurrentProject, pushToast],
+  );
+
+  const handleImportPortableProject = useCallback(
+    async (file: File) => {
+      if (hasUnsavedChangesRef.current) {
+        setPendingReplaceAction({ kind: 'importPortable', file });
+        return;
+      }
+      await performImportPortableProject(file);
+    },
+    [performImportPortableProject],
+  );
+
   const handleImportProjectJSON = useCallback(
     async (file: File) => {
       if (hasUnsavedChangesRef.current) {
@@ -2183,11 +2281,18 @@ export default function App() {
         performNewProject();
       } else if (action.kind === 'load') {
         await performLoadProjectById(action.projectId);
+      } else if (action.kind === 'importPortable') {
+        await performImportPortableProject(action.file);
       } else {
         await performImportProjectJSON(action.file);
       }
     },
-    [performImportProjectJSON, performLoadProjectById, performNewProject],
+    [
+      performImportPortableProject,
+      performImportProjectJSON,
+      performLoadProjectById,
+      performNewProject,
+    ],
   );
 
   const handleConfirmDiscardAndContinue = useCallback(async () => {
@@ -2671,10 +2776,13 @@ export default function App() {
         onClose={() => setLoadModalOpen(false)}
         onLoadProject={handleLoadProjectById}
         onImportProjectJSON={handleImportProjectJSON}
+        onExportPortableProject={handleExportPortableProject}
+        onImportPortableProject={handleImportPortableProject}
+        portableStatusMessage={portableStatusMessage}
         onProjectDeleted={handleProjectDeleted}
       />
 
-      {/* Unsaved Changes Confirmation Dialog for New / Load / Import JSON (avoids window.confirm) */}
+      {/* Unsaved Changes Confirmation Dialog for New / Load / Import (avoids window.confirm) */}
       {pendingReplaceAction && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
@@ -2691,13 +2799,15 @@ export default function App() {
                 ? 'Start a new project?'
                 : pendingReplaceAction.kind === 'load'
                   ? 'Load another project?'
-                  : 'Import JSON project?'}
+                  : pendingReplaceAction.kind === 'importPortable'
+                    ? 'Import portable project?'
+                    : 'Import JSON project?'}
             </h2>
             <p className="mt-1.5 text-xs leading-relaxed text-[#a8b0bf]">
               You have unsaved changes in <strong className="text-[#e8eaee]">{project.name}</strong>.
               {pendingReplaceAction.kind === 'load' && pendingReplaceAction.projectName
                 ? ` Opening "${pendingReplaceAction.projectName}" will replace your current workspace.`
-                : pendingReplaceAction.kind === 'import'
+                : pendingReplaceAction.kind === 'import' || pendingReplaceAction.kind === 'importPortable'
                   ? ` Importing "${pendingReplaceAction.file.name}" will replace your current workspace.`
                   : ' Starting a new project will replace your current workspace.'}
             </p>
@@ -2727,6 +2837,17 @@ export default function App() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Portable Package Progress Pill (when modal is closed) */}
+      {portableStatusMessage && !loadModalOpen && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-none fixed bottom-16 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-md border border-amber-500/40 bg-[#1a1d24] px-3 py-2 text-xs text-amber-200 shadow-lg md:bottom-4"
+        >
+          <span>{portableStatusMessage}</span>
         </div>
       )}
 

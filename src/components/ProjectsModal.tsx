@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { FolderOpen, Trash2, Upload, X } from 'lucide-react';
+import { FolderOpen, Loader2, Package, PackageOpen, Trash2, Upload, X } from 'lucide-react';
 import { ProjectSummary } from '../types/studio';
 import { deleteProject, listProjects } from '../storage/projectStore';
 
@@ -10,6 +10,9 @@ interface ProjectsModalProps {
   onClose: () => void;
   onLoadProject: (projectId: string, projectName?: string) => void;
   onImportProjectJSON: (file: File) => void;
+  onExportPortableProject?: (projectId?: string, projectName?: string) => Promise<void> | void;
+  onImportPortableProject?: (file: File) => void;
+  portableStatusMessage?: string | null;
   onProjectDeleted?: (projectId: string, result: { deletedAssetIds: string[]; retainedAssetIds: string[] }) => void;
 }
 
@@ -20,15 +23,20 @@ export function ProjectsModal({
   onClose,
   onLoadProject,
   onImportProjectJSON,
+  onExportPortableProject,
+  onImportPortableProject,
+  portableStatusMessage = null,
   onProjectDeleted,
 }: ProjectsModalProps) {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [exportingId, setExportingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const jsonInputRef = useRef<HTMLInputElement>(null);
+  const portableInputRef = useRef<HTMLInputElement>(null);
 
   const refresh = async () => {
     setLoading(true);
@@ -76,6 +84,23 @@ export function ProjectsModal({
     }
   };
 
+  const handleExportPortable = async (projectId?: string, projectName?: string) => {
+    if (!onExportPortableProject) return;
+    const key = projectId ?? '__current__';
+    setExportingId(key);
+    setError(null);
+    setNotice(null);
+    try {
+      await onExportPortableProject(projectId, projectName);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export portable project.');
+    } finally {
+      setExportingId(null);
+    }
+  };
+
+  const isPortableBusy = Boolean(portableStatusMessage) || exportingId !== null;
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
@@ -102,6 +127,20 @@ export function ProjectsModal({
             e.target.value = '';
           }}
         />
+        <input
+          ref={portableInputRef}
+          type="file"
+          accept=".cartoonstudio,.zip"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file && onImportPortableProject) {
+              onImportPortableProject(file);
+              onClose();
+            }
+            e.target.value = '';
+          }}
+        />
 
         <div className="flex h-12 shrink-0 items-center justify-between border-b border-[#2c313d] px-4">
           <h2 id="ocs-load-modal-title" className="font-display text-sm font-semibold text-[#f0f2f6]">
@@ -118,6 +157,12 @@ export function ProjectsModal({
         </div>
 
         <div className="studio-scroll flex-1 overflow-y-auto p-3">
+          {portableStatusMessage && (
+            <div className="mb-2 flex items-center gap-2 rounded border border-amber-500/35 bg-amber-500/10 p-2.5 text-xs text-amber-200">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+              <span className="truncate">{portableStatusMessage}</span>
+            </div>
+          )}
           {error && (
             <div className="mb-2 rounded border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
               {error}
@@ -174,7 +219,7 @@ export function ProjectsModal({
                       <div className="flex shrink-0 items-center gap-1.5">
                         <button
                           type="button"
-                          disabled={isDeleting}
+                          disabled={isDeleting || isPortableBusy}
                           onClick={() => {
                             onLoadProject(item.id, item.name);
                             onClose();
@@ -184,9 +229,25 @@ export function ProjectsModal({
                           <FolderOpen className="h-3.5 w-3.5" />
                           <span>Open</span>
                         </button>
+                        {onExportPortableProject && (
+                          <button
+                            type="button"
+                            disabled={isDeleting || isPortableBusy}
+                            onClick={() => handleExportPortable(item.id, item.name)}
+                            aria-label={`Export portable package for ${item.name}`}
+                            title="Export Portable Project (.cartoonstudio)"
+                            className="inline-flex h-8 w-8 items-center justify-center rounded border border-[#323947] text-[#9aa3b5] transition-colors hover:border-amber-500/50 hover:text-amber-300 disabled:opacity-60"
+                          >
+                            {exportingId === item.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Package className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        )}
                         <button
                           type="button"
-                          disabled={isDeleting}
+                          disabled={isDeleting || isPortableBusy}
                           onClick={() => setConfirmDeleteId(isConfirming ? null : item.id)}
                           aria-label={`Delete ${item.name}`}
                           title="Delete saved project"
@@ -233,22 +294,57 @@ export function ProjectsModal({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[#2c313d] bg-[#161920] px-4 py-2.5">
-          <button
-            type="button"
-            onClick={() => jsonInputRef.current?.click()}
-            className="inline-flex h-8 items-center gap-1.5 rounded border border-[#353c4a] px-3 text-xs font-medium text-[#d8dce4] hover:bg-[#242934]"
-          >
-            <Upload className="h-3.5 w-3.5" />
-            <span>Import JSON File</span>
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="inline-flex h-8 items-center rounded px-3 text-xs font-medium text-[#9aa3b5] hover:bg-[#242934] hover:text-white"
-          >
-            Cancel
-          </button>
+        <div className="flex shrink-0 flex-col gap-2 border-t border-[#2c313d] bg-[#161920] px-4 py-2.5">
+          {(onExportPortableProject || onImportPortableProject) && (
+            <div className="flex flex-wrap items-center gap-2">
+              {onExportPortableProject && (
+                <button
+                  type="button"
+                  disabled={isPortableBusy}
+                  onClick={() => handleExportPortable(undefined, undefined)}
+                  className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded border border-amber-500/40 bg-amber-500/10 px-3 text-xs font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-60 sm:flex-initial"
+                  title="Export active project and all imported 3D models as .cartoonstudio"
+                >
+                  {exportingId === '__current__' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Package className="h-3.5 w-3.5" />
+                  )}
+                  <span>Export Portable Project</span>
+                </button>
+              )}
+              {onImportPortableProject && (
+                <button
+                  type="button"
+                  disabled={isPortableBusy}
+                  onClick={() => portableInputRef.current?.click()}
+                  className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded border border-[#3a4252] bg-[#202530] px-3 text-xs font-medium text-[#e8eaee] hover:bg-[#282f3c] disabled:opacity-60 sm:flex-initial"
+                  title="Import self-contained .cartoonstudio project package"
+                >
+                  <PackageOpen className="h-3.5 w-3.5 text-amber-400" />
+                  <span>Import Portable Project</span>
+                </button>
+              )}
+            </div>
+          )}
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              disabled={isPortableBusy}
+              onClick={() => jsonInputRef.current?.click()}
+              className="inline-flex h-8 items-center gap-1.5 rounded border border-[#353c4a] px-3 text-xs font-medium text-[#d8dce4] hover:bg-[#242934] disabled:opacity-60"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>Import JSON File</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex h-8 items-center rounded px-3 text-xs font-medium text-[#9aa3b5] hover:bg-[#242934] hover:text-white"
+            >
+              Close
+            </button>
+          </div>
         </div>
       </div>
     </div>
