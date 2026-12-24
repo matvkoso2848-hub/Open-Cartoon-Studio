@@ -11,11 +11,15 @@ import {
   PanelRight,
 } from 'lucide-react';
 
+import { SaveStatus } from '../storage/saveCoordinator';
+
 interface TopToolbarProps {
   projectName: string;
   onProjectNameChange: (name: string) => void;
   hasUnsavedChanges: boolean;
   isSaving: boolean;
+  saveStatus?: SaveStatus;
+  saveErrorMessage?: string | null;
   onNewProject: () => void;
   onSaveProject: () => void;
   onOpenLoadModal: () => void;
@@ -33,6 +37,8 @@ export function TopToolbar({
   onProjectNameChange,
   hasUnsavedChanges,
   isSaving,
+  saveStatus = 'idle',
+  saveErrorMessage = null,
   onNewProject,
   onSaveProject,
   onOpenLoadModal,
@@ -113,11 +119,26 @@ export function TopToolbar({
             onChange={(e) => onProjectNameChange(e.target.value)}
             className="w-40 rounded bg-transparent px-1.5 py-1 text-xs font-medium text-[#d8dce4] outline-none transition-colors hover:bg-[#222630] focus:bg-[#222630] focus:ring-1 focus:ring-amber-500/60 md:w-48"
           />
-          {hasUnsavedChanges && (
+          {saveStatus === 'saving' ? (
+            <span className="whitespace-nowrap text-[11px] text-[#9aa3b5]" title="Saving to browser storage">
+              Saving...
+            </span>
+          ) : saveStatus === 'error' ? (
+            <span
+              className="whitespace-nowrap text-[11px] text-rose-400"
+              title={saveErrorMessage ?? 'Save failed. Click Save to retry.'}
+            >
+              Save failed
+            </span>
+          ) : hasUnsavedChanges ? (
             <span className="whitespace-nowrap text-[11px] text-amber-400/90" title="Unsaved changes">
               Unsaved
             </span>
-          )}
+          ) : saveStatus === 'saved' ? (
+            <span className="whitespace-nowrap text-[11px] text-emerald-400/80" title="All changes saved in browser storage">
+              Saved
+            </span>
+          ) : null}
         </div>
       </div>
 

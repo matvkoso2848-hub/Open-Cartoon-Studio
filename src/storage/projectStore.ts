@@ -74,18 +74,133 @@ function awaitRequest<T>(req: IDBRequest<T>): Promise<T> {
   });
 }
 
+export interface DeleteProjectResult {
+  deletedAssetIds: string[];
+  retainedAssetIds: string[];
+}
+
+export interface AssetCleanupOptions {
+  /** Optional subset of asset IDs to check; when omitted, scans all stored asset keys. */
+  candidateAssetIds?: Iterable<string>;
+  /** Asset IDs that must not be deleted even if not yet saved in IndexedDB (e.g., active open scene). */
+  protectedAssetIds?: Iterable<string>;
+}
+
+function formatStorageError(err: unknown, fallback: string): Error {
+  if (err instanceof DOMException) {
+    if (err.name === 'QuotaExceededError') {
+      return new Error('Browser storage is full. Delete old projects or large models and try again.');
+    }
+    if (err.name === 'SecurityError') {
+      return new Error('Browser storage access was denied in this context.');
+    }
+    if (err.name === 'InvalidStateError') {
+      return new Error('Browser storage is temporarily unavailable. Reload the page and try again.');
+    }
+  }
+  return err instanceof Error ? err : new Error(fallback);
+}
+
+/**
+ * Extracts all unique non-empty binary asset IDs referenced by a project's objects.
+ */
+export function collectProjectAssetIds(
+  project: Pick<StudioProject, 'objects'> | null | undefined,
+): Set<string> {
+  const ids = new Set<string>();
+  if (!project || !Array.isArray(project.objects)) return ids;
+  for (const obj of project.objects) {
+    if (obj && typeof obj.assetId === 'string' && obj.assetId.trim()) {
+      ids.add(obj.assetId.trim());
+    }
+  }
+  return ids;
+}
+
+function collectAssetIdsFromProjects(
+  projects: readonly Partial<StudioProject>[],
+  excludeProjectId?: string,
+  extraProtected?: Iterable<string>,
+): Set<string> {
+  const referenced = new Set<string>();
+  for (const p of projects) {
+    if (!p || typeof p !== 'object') continue;
+    if (excludeProjectId && p.id === excludeProjectId) continue;
+    if (!Array.isArray(p.objects)) continue;
+    for (const obj of p.objects) {
+      if (obj && typeof obj.assetId === 'string' && obj.assetId.trim()) {
+        referenced.add(obj.assetId.trim());
+      }
+    }
+  }
+  if (extraProtected) {
+    for (const id of extraProtected) {
+      if (typeof id === 'string' && id.trim()) {
+        referenced.add(id.trim());
+      }
+    }
+  }
+  return referenced;
+}
+
+/**
+ * Attempts to request persistent browser storage so IndexedDB data is less likely to be evicted.
+ * Safe no-op on browsers that do not support `navigator.storage.persist()`.
+ */
+export async function requestPersistentStorage(): Promise<'granted' | 'denied' | 'unsupported'> {
+  if (
+    typeof navigator === 'undefined' ||
+    !navigator.storage ||
+    typeof navigator.storage.persist !== 'function'
+  ) {
+    return 'unsupported';
+  }
+  try {
+    if (typeof navigator.storage.persisted === 'function') {
+      const already = await navigator.storage.persisted();
+      if (already) return 'granted';
+    }
+    const granted = await navigator.storage.persist();
+    return granted ? 'granted' : 'denied';
+  } catch {
+    return 'unsupported';
+  }
+}
+
+/**
+ * Persists a binary model asset into IndexedDB and verifies the record key exists afterward.
+ */
 export async function saveAssetBinary(record: StoredAssetRecord): Promise<void> {
+  if (!record || typeof record.id !== 'string' || !record.id.trim()) {
+    throw new Error('Asset record is missing a valid identifier.');
+  }
+  if (!(record.data instanceof ArrayBuffer) || record.data.byteLength === 0) {
+    throw new Error('Asset binary data is empty or invalid.');
+  }
+
   const db = await openDatabase();
   try {
     const tx = db.transaction(ASSETS_STORE, 'readwrite');
     tx.objectStore(ASSETS_STORE).put(record);
     await awaitTx(tx);
+
+    // Zero-copy key verification so large GLB buffers are not duplicated in RAM on mobile.
+    const verifyTx = db.transaction(ASSETS_STORE, 'readonly');
+    const verifiedKey = await awaitRequest<IDBValidKey | undefined>(
+      verifyTx.objectStore(ASSETS_STORE).getKey(record.id),
+    );
+    if (verifiedKey !== record.id) {
+      throw new Error('Model binary write could not be verified in IndexedDB.');
+    }
+  } catch (err) {
+    throw formatStorageError(err, 'Failed to save model binary to IndexedDB.');
   } finally {
     db.close();
   }
 }
 
 export async function loadAssetBinary(assetId: string): Promise<StoredAssetRecord | null> {
+  if (!assetId || !assetId.trim()) return null;
   const db = await openDatabase();
   try {
     const tx = db.transaction(ASSETS_STORE, 'readonly');
@@ -93,27 +208,128 @@ export async function loadAssetBinary(assetId: string): Promise<StoredAssetRecor
       tx.objectStore(ASSETS_STORE).get(assetId),
     );
     return result ?? null;
+  } catch (err) {
+    throw formatStorageError(err, 'Failed to read model binary from IndexedDB.');
   } finally {
     db.close();
   }
 }
 
-export async function deleteAssetBinary(assetId: string): Promise<void> {
+/**
+ * Returns the union of all binary asset IDs referenced across saved projects.
+ */
+export async function getReferencedAssetIds(
+  excludeProjectId?: string,
+  extraProtected?: Iterable<string>,
+): Promise<Set<string>> {
   const db = await openDatabase();
   try {
+    const tx = db.transaction(PROJECTS_STORE, 'readonly');
+    const allProjects = await awaitRequest<StudioProject[]>(
+      tx.objectStore(PROJECTS_STORE).getAll(),
+    );
+    return collectAssetIdsFromProjects(allProjects, excludeProjectId, extraProtected);
+  } catch (err) {
+    throw formatStorageError(err, 'Failed to inspect project asset references.');
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Safely deletes a binary asset only when no saved project (or protected set) still references it.
+ * Pass `force: true` only when rolling back an uncommitted import that was never added to any scene.
+ * Returns `true` if deleted, `false` if retained due to active references.
+ */
+export async function deleteAssetBinary(
+  assetId: string,
+  options?: { force?: boolean; protectedAssetIds?: Iterable<string> },
+): Promise<boolean> {
+  if (!assetId || !assetId.trim()) return false;
+  const db = await openDatabase();
+  try {
+    if (!options?.force) {
+      const refTx = db.transaction(PROJECTS_STORE, 'readonly');
+      const allProjects = await awaitRequest<StudioProject[]>(
+        refTx.objectStore(PROJECTS_STORE).getAll(),
+      );
+      const referenced = collectAssetIdsFromProjects(
+        allProjects,
+        undefined,
+        options?.protectedAssetIds,
+      );
+      if (referenced.has(assetId)) {
+        return false;
+      }
+    }
+
     const tx = db.transaction(ASSETS_STORE, 'readwrite');
     tx.objectStore(ASSETS_STORE).delete(assetId);
     await awaitTx(tx);
+    return true;
+  } catch (err) {
+    throw formatStorageError(err, 'Failed to delete model binary from IndexedDB.');
   } finally {
     db.close();
   }
 }
 
-function formatStorageError(err: unknown, fallback: string): Error {
-  if (err instanceof DOMException && err.name === 'QuotaExceededError') {
-    return new Error('Browser storage is full. Delete old projects or large models and try again.');
+/**
+ * Removes orphaned binary assets that are no longer referenced by any saved project
+ * or by the optional `protectedAssetIds` set (e.g., unsaved objects in the active scene).
+ * Returns the list of asset IDs that were deleted.
+ */
+export async function cleanupOrphanedAssets(
+  options?: AssetCleanupOptions,
+): Promise<string[]> {
+  const db = await openDatabase();
+  try {
+    const refTx = db.transaction(PROJECTS_STORE, 'readonly');
+    const allProjects = await awaitRequest<StudioProject[]>(
+      refTx.objectStore(PROJECTS_STORE).getAll(),
+    );
+    const referenced = collectAssetIdsFromProjects(
+      allProjects,
+      undefined,
+      options?.protectedAssetIds,
+    );
+
+    const candidates: string[] = [];
+    if (options?.candidateAssetIds) {
+      const seen = new Set<string>();
+      for (const id of options.candidateAssetIds) {
+        if (typeof id === 'string' && id.trim() && !seen.has(id.trim())) {
+          seen.add(id.trim());
+          candidates.push(id.trim());
+        }
+      }
+    } else {
+      const keysTx = db.transaction(ASSETS_STORE, 'readonly');
+      const allKeys = await awaitRequest<IDBValidKey[]>(
+        keysTx.objectStore(ASSETS_STORE).getAllKeys(),
+      );
+      for (const k of allKeys) {
+        if (typeof k === 'string' && k.trim()) {
+          candidates.push(k);
+        }
+      }
+    }
+
+    const toDelete = candidates.filter((id) => !referenced.has(id));
+    if (toDelete.length === 0) return [];
+
+    const deleteTx = db.transaction(ASSETS_STORE, 'readwrite');
+    const store = deleteTx.objectStore(ASSETS_STORE);
+    for (const id of toDelete) {
+      store.delete(id);
+    }
+    await awaitTx(deleteTx);
+    return toDelete;
+  } catch (err) {
+    throw formatStorageError(err, 'Failed to clean up unused model binaries.');
+  } finally {
+    db.close();
   }
-  return err instanceof Error ? err : new Error(fallback);
 }
 
 const VALID_KINDS = new Set(['humanoid', 'box', 'sphere', 'cylinder', 'gltf']);
@@ -699,6 +915,8 @@ export async function loadProject(projectId: string): Promise<StudioProject> {
       throw new Error('Saved project was not found in browser storage.');
     }
     return sanitizeProjectData(project);
+  } catch (err) {
+    throw formatStorageError(err, 'Failed to load saved project from IndexedDB.');
   } finally {
     db.close();
   }
@@ -724,32 +942,100 @@ export async function listProjects(): Promise<ProjectSummary[]> {
         schemaVersion: typeof p.schemaVersion === 'number' ? p.schemaVersion : 1,
       }))
       .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-  } finally {
-    db.close();
-  }
-}
-
-export async function deleteProject(projectId: string): Promise<void> {
-  const db = await openDatabase();
-  try {
-    const tx = db.transaction(PROJECTS_STORE, 'readwrite');
-    tx.objectStore(PROJECTS_STORE).delete(projectId);
-    await awaitTx(tx);
+  } catch (err) {
+    throw formatStorageError(err, 'Failed to read saved projects from IndexedDB.');
   } finally {
     db.close();
   }
 }
 
 /**
+ * Deletes a saved project and cleans up ONLY binary assets that are no longer referenced
+ * by any remaining saved project or by `options.protectedAssetIds` (e.g., the open scene).
+ */
+export async function deleteProject(
+  projectId: string,
+  options?: { protectedAssetIds?: Iterable<string> },
+): Promise<DeleteProjectResult> {
+  const db = await openDatabase();
+  try {
+    const readTx = db.transaction(PROJECTS_STORE, 'readonly');
+    const allProjects = await awaitRequest<StudioProject[]>(
+      readTx.objectStore(PROJECTS_STORE).getAll(),
+    );
+
+    const target = allProjects.find((p) => p && p.id === projectId);
+    const candidateAssetIds = collectProjectAssetIds(target);
+    const stillReferenced = collectAssetIdsFromProjects(
+      allProjects,
+      projectId,
+      options?.protectedAssetIds,
+    );
+
+    const deletedAssetIds: string[] = [];
+    const retainedAssetIds: string[] = [];
+    for (const assetId of candidateAssetIds) {
+      if (stillReferenced.has(assetId)) {
+        retainedAssetIds.push(assetId);
+      } else {
+        deletedAssetIds.push(assetId);
+      }
+    }
+
+    // Delete project record and unreferenced binary assets atomically in one transaction.
+    const stores = deletedAssetIds.length > 0 ? [PROJECTS_STORE, ASSETS_STORE] : [PROJECTS_STORE];
+    const tx = db.transaction(stores, 'readwrite');
+    tx.objectStore(PROJECTS_STORE).delete(projectId);
+    if (deletedAssetIds.length > 0) {
+      const assetStore = tx.objectStore(ASSETS_STORE);
+      for (const assetId of deletedAssetIds) {
+        assetStore.delete(assetId);
+      }
+    }
+    await awaitTx(tx);
+
+    return { deletedAssetIds, retainedAssetIds };
+  } catch (err) {
+    throw formatStorageError(err, 'Failed to delete saved project from IndexedDB.');
+  } finally {
+    db.close();
+  }
+}
+
+export interface ProjectExportEnvelope {
+  application: 'Open Cartoon Studio';
+  version: '1.0';
+  schemaVersion: number;
+  exportedAt: string;
+  project: StudioProject;
+}
+
+/**
+ * Builds the versioned JSON export envelope for a StudioProject.
+ * Older envelopes (e.g. `0.2`, `0.3`) and raw project JSON remain importable via `parseProjectJSON`.
+ */
+export function createProjectExportPayload(project: StudioProject): ProjectExportEnvelope {
+  const schemaVersion =
+    typeof project.schemaVersion === 'number' && Number.isFinite(project.schemaVersion)
+      ? Math.max(project.schemaVersion, CURRENT_SCHEMA_VERSION)
+      : CURRENT_SCHEMA_VERSION;
+  return {
+    application: 'Open Cartoon Studio',
+    version: '1.0',
+    schemaVersion,
+    exportedAt: new Date().toISOString(),
+    project: {
+      ...project,
+      schemaVersion,
+    },
+  };
+}
+
+/**
  * Exports scene project data as a clean JSON file download.
  */
 export function exportProjectToJSON(project: StudioProject): void {
-  const payload = {
-    application: 'Open Cartoon Studio',
-    version: '0.3',
-    exportedAt: new Date().toISOString(),
-    project,
-  };
+  const payload = createProjectExportPayload(project);
 
   const json = JSON.stringify(payload, null, 2);
   const blob = new Blob([json], { type: 'application/json' });

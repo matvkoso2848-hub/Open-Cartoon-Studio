@@ -75,14 +75,20 @@ import {
   evaluateClipLayersAtFrame,
 } from './engine/clipBlender';
 import { parseGltfBuffer } from './engine/gltfManager';
+import { disposeObjectSubtree } from './engine/proceduralAssets';
 import {
+  cleanupOrphanedAssets,
+  collectProjectAssetIds,
+  deleteAssetBinary,
   exportProjectToJSON,
   loadAssetBinary,
   loadProject,
   parseProjectJSON,
+  requestPersistentStorage,
   saveAssetBinary,
   saveProject,
 } from './storage/projectStore';
+import { SaveCoordinator, SaveStatus } from './storage/saveCoordinator';
 import { TopToolbar } from './components/TopToolbar';
 import { ViewportHUD } from './components/ViewportHUD';
 import { SceneHierarchy } from './components/SceneHierarchy';
@@ -105,8 +111,10 @@ export default function App() {
   const [transformMode, setTransformMode] = useState<TransformMode>('translate');
   const [transformSpace, setTransformSpace] = useState<TransformSpace>('world');
   const [gridVisible, setGridVisible] = useState<boolean>(true);
-  const [hasUnsavedChanges, setHasUnsavedChanges] = useState<boolean>(false);
+  const [hasUnsavedChanges, setHasUnsavedChangesState] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
+  const [saveErrorMessage, setSaveErrorMessage] = useState<string | null>(null);
   const [contextLost, setContextLost] = useState<boolean>(false);
 
   // Panels & modals
@@ -115,7 +123,12 @@ export default function App() {
   const [timelineCollapsed, setTimelineCollapsed] = useState<boolean>(false);
   const [mobileTab, setMobileTab] = useState<MobilePanelTab>('viewport');
   const [loadModalOpen, setLoadModalOpen] = useState<boolean>(false);
-  const [confirmNewOpen, setConfirmNewOpen] = useState<boolean>(false);
+  const [pendingReplaceAction, setPendingReplaceAction] = useState<
+    | { kind: 'new' }
+    | { kind: 'load'; projectId: string; projectName?: string }
+    | { kind: 'import'; file: File }
+    | null
+  >(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   // Version 0.2 & 0.3 Rigging, Face & Animation State
@@ -155,6 +168,18 @@ export default function App() {
   const isPlayingRef = useRef<boolean>(isPlaying);
   const livePreviewRef = useRef<TransformData | null>(livePreviewTransform);
   const toastSeqRef = useRef<number>(1);
+  const hasUnsavedChangesRef = useRef<boolean>(hasUnsavedChanges);
+  const autosaveTimerRef = useRef<number | null>(null);
+  const lastSavedAssetIdsRef = useRef<Set<string>>(new Set());
+  const saveCoordinatorRef = useRef<SaveCoordinator | null>(null);
+  if (!saveCoordinatorRef.current) {
+    saveCoordinatorRef.current = new SaveCoordinator(saveProject, (state) => {
+      setHasUnsavedChangesState(state.hasUnsavedChanges);
+      setIsSaving(state.inFlight);
+      setSaveStatus(state.status);
+      setSaveErrorMessage(state.lastError);
+    });
+  }
 
   projectRef.current = project;
   selectedIdRef.current = selectedId;
@@ -170,6 +195,27 @@ export default function App() {
   currentFrameRef.current = currentFrame;
   isPlayingRef.current = isPlaying;
   livePreviewRef.current = livePreviewTransform;
+  hasUnsavedChangesRef.current = hasUnsavedChanges;
+
+  const setHasUnsavedChanges = useCallback((dirty: boolean) => {
+    const coord = saveCoordinatorRef.current;
+    if (!coord) {
+      setHasUnsavedChangesState(dirty);
+      return;
+    }
+    if (dirty) {
+      coord.markDirty();
+    } else {
+      coord.reset(false);
+    }
+  }, []);
+
+  const clearAutosaveTimer = useCallback(() => {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+  }, []);
 
   const pushToast = useCallback((kind: ToastMessage['kind'], message: string) => {
     const id = toastSeqRef.current++;
@@ -181,6 +227,22 @@ export default function App() {
 
   const dismissToast = useCallback((id: number) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  // Request persistent storage gracefully when supported (best-effort, non-blocking)
+  useEffect(() => {
+    void requestPersistentStorage();
+  }, []);
+
+  // Warn before closing/reloading the browser tab only when there are unsaved changes
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!hasUnsavedChangesRef.current) return;
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, []);
 
   const evaluateAllAtFrame = useCallback(
@@ -1857,7 +1919,6 @@ export default function App() {
         const loaded = await parseGltfBuffer(buffer, file.name, objectId);
         const assetId = createId('asset');
 
-        let storedInIdb = true;
         try {
           await saveAssetBinary({
             id: assetId,
@@ -1867,8 +1928,13 @@ export default function App() {
             createdAt: new Date().toISOString(),
           });
         } catch (storageErr) {
-          storedInIdb = false;
-          console.warn('Could not persist GLTF binary in IndexedDB:', storageErr);
+          disposeObjectSubtree(loaded.root);
+          const msg =
+            storageErr instanceof Error
+              ? storageErr.message
+              : 'Could not save the 3D model binary to browser storage.';
+          pushToast('error', `Import cancelled for ${file.name}: ${msg}`);
+          return;
         }
 
         const cleanName = file.name.replace(/\.(glb|gltf)$/i, '') || 'Imported Model';
@@ -1879,15 +1945,21 @@ export default function App() {
           visible: true,
           transform: createIdentityTransform(),
           color: '#ffffff',
-          assetId: storedInIdb ? assetId : undefined,
+          assetId,
           modelMeta: loaded.meta,
           activeClipName: loaded.meta.embeddedAnimations[0] ?? null,
           playEmbeddedClip: loaded.meta.embeddedAnimations.length > 0,
           showSkeleton: Boolean(loaded.meta.hasSkeleton),
         };
 
-        // Mount immediately into Three.js without parsing twice
-        controllerRef.current?.mountParsedGltf(newObj, loaded.root, loaded.clips);
+        // Mount immediately into Three.js without parsing twice; roll back binary on mount error
+        try {
+          controllerRef.current?.mountParsedGltf(newObj, loaded.root, loaded.clips);
+        } catch (mountErr) {
+          disposeObjectSubtree(loaded.root);
+          await deleteAssetBinary(assetId, { force: true }).catch(() => undefined);
+          throw mountErr;
+        }
 
         setProject((prev) => ({ ...prev, objects: [...prev.objects, newObj] }));
         setSelectedId(newObj.id);
@@ -1906,28 +1978,90 @@ export default function App() {
             ? `, ${loaded.meta.boneCount} bones`
             : '';
 
-        if (storedInIdb) {
-          pushToast(
-            'success',
-            `Imported ${file.name} (${loaded.meta.triangleCount.toLocaleString()} tris${rigSummary}).`,
-          );
-        } else {
-          pushToast(
-            'info',
-            `Imported ${file.name} for this session (could not cache binary in IndexedDB).`,
-          );
-        }
+        pushToast(
+          'success',
+          `Imported ${file.name} (${loaded.meta.triangleCount.toLocaleString()} tris${rigSummary}).`,
+        );
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to load GLB/GLTF file.';
         pushToast('error', msg);
       }
     },
-    [pushToast],
+    [pushToast, setHasUnsavedChanges],
   );
 
   // Project Persistence Controls
+  const persistCurrentProject = useCallback(
+    async (notifySuccess: boolean): Promise<boolean> => {
+      clearAutosaveTimer();
+      const coord = saveCoordinatorRef.current;
+      if (!coord) return false;
+
+      const result = await coord.requestSave(
+        () => projectRef.current,
+        async (saved, submitted, sameEpoch) => {
+          if (sameEpoch) {
+            const previousSavedIds = lastSavedAssetIdsRef.current;
+            const nextSavedIds = collectProjectAssetIds(submitted);
+            const removedAssetIds: string[] = [];
+            for (const id of previousSavedIds) {
+              if (!nextSavedIds.has(id)) {
+                removedAssetIds.push(id);
+              }
+            }
+            lastSavedAssetIdsRef.current = nextSavedIds;
+            projectRef.current = {
+              ...projectRef.current,
+              updatedAt: saved.updatedAt,
+            };
+
+            if (removedAssetIds.length > 0) {
+              await cleanupOrphanedAssets({
+                candidateAssetIds: removedAssetIds,
+                protectedAssetIds: collectProjectAssetIds(projectRef.current),
+              });
+            }
+          }
+        },
+      );
+
+      if (result.ok) {
+        if (notifySuccess && result.sameEpoch) {
+          pushToast('success', `Saved "${projectRef.current.name}" to browser IndexedDB.`);
+        }
+        return true;
+      }
+
+      if (result.sameEpoch) {
+        pushToast('error', result.error ?? 'Failed to save project to IndexedDB.');
+      }
+      return false;
+    },
+    [clearAutosaveTimer, pushToast],
+  );
+
+  // Debounced autosave (never writes per animation frame or slider tick; pauses during playback or error)
+  useEffect(() => {
+    clearAutosaveTimer();
+    const coord = saveCoordinatorRef.current;
+    if (!hasUnsavedChanges || isPlaying || !coord || coord.getState().errorPaused) {
+      return;
+    }
+
+    autosaveTimerRef.current = window.setTimeout(() => {
+      autosaveTimerRef.current = null;
+      if (!hasUnsavedChangesRef.current || isPlayingRef.current) return;
+      if (saveCoordinatorRef.current?.getState().errorPaused) return;
+      void persistCurrentProject(false);
+    }, 1800);
+
+    return clearAutosaveTimer;
+  }, [project, hasUnsavedChanges, isPlaying, clearAutosaveTimer, persistCurrentProject]);
+
   const performNewProject = useCallback(() => {
+    clearAutosaveTimer();
     const fresh = createDefaultProject();
+    lastSavedAssetIdsRef.current = collectProjectAssetIds(fresh);
     setIsPlaying(false);
     setProject(fresh);
     setSelectedId('char_demo_humanoid');
@@ -1935,39 +2069,18 @@ export default function App() {
     setLiveBonePose(null);
     setCurrentFrame(0);
     setLivePreviewTransform(null);
-    setHasUnsavedChanges(false);
-    setConfirmNewOpen(false);
+    saveCoordinatorRef.current?.reset(false);
+    setPendingReplaceAction(null);
     window.setTimeout(() => controllerRef.current?.setCameraPreset('perspective'), 30);
     pushToast('info', 'Created a new project.');
-  }, [pushToast]);
+  }, [clearAutosaveTimer, pushToast]);
 
-  const handleRequestNewProject = useCallback(() => {
-    if (hasUnsavedChanges) {
-      setConfirmNewOpen(true);
-    } else {
-      performNewProject();
-    }
-  }, [hasUnsavedChanges, performNewProject]);
-
-  const handleSaveProject = useCallback(async () => {
-    setIsSaving(true);
-    try {
-      const saved = await saveProject(projectRef.current);
-      setProject(saved);
-      setHasUnsavedChanges(false);
-      pushToast('success', `Saved "${saved.name}" to browser IndexedDB.`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to save project to IndexedDB.';
-      pushToast('error', msg);
-    } finally {
-      setIsSaving(false);
-    }
-  }, [pushToast]);
-
-  const handleLoadProjectById = useCallback(
+  const performLoadProjectById = useCallback(
     async (projectId: string) => {
+      clearAutosaveTimer();
       try {
         const loaded = await loadProject(projectId);
+        lastSavedAssetIdsRef.current = collectProjectAssetIds(loaded);
         setIsPlaying(false);
         setProject(loaded);
         setSelectedId(loaded.objects[0]?.id ?? null);
@@ -1975,37 +2088,33 @@ export default function App() {
         setLiveBonePose(null);
         setCurrentFrame(0);
         setLivePreviewTransform(null);
-        setHasUnsavedChanges(false);
+        saveCoordinatorRef.current?.reset(false);
+        setPendingReplaceAction(null);
         pushToast('success', `Loaded "${loaded.name}".`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to load saved project.';
         pushToast('error', msg);
       }
     },
-    [pushToast],
+    [clearAutosaveTimer, pushToast],
   );
 
-  const handleExportJSON = useCallback(() => {
-    try {
-      exportProjectToJSON(projectRef.current);
-      pushToast('success', `Exported "${projectRef.current.name}" as JSON.`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to export scene JSON.';
-      pushToast('error', msg);
-    }
-  }, [pushToast]);
-
-  const handleImportProjectJSON = useCallback(
+  const performImportProjectJSON = useCallback(
     async (file: File) => {
+      clearAutosaveTimer();
       try {
         const text = await file.text();
         const parsed = parseProjectJSON(text);
+        lastSavedAssetIdsRef.current = new Set();
         setIsPlaying(false);
         setProject(parsed);
         setSelectedId(parsed.objects[0]?.id ?? null);
+        setSelectedBoneName(null);
+        setLiveBonePose(null);
         setCurrentFrame(0);
         setLivePreviewTransform(null);
-        setHasUnsavedChanges(true);
+        saveCoordinatorRef.current?.reset(true);
+        setPendingReplaceAction(null);
 
         const gltfCount = parsed.objects.filter((o) => o.kind === 'gltf').length;
         if (gltfCount > 0) {
@@ -2021,6 +2130,90 @@ export default function App() {
         pushToast('error', msg);
       }
     },
+    [clearAutosaveTimer, pushToast],
+  );
+
+  const handleRequestNewProject = useCallback(() => {
+    if (hasUnsavedChangesRef.current) {
+      setPendingReplaceAction({ kind: 'new' });
+    } else {
+      performNewProject();
+    }
+  }, [performNewProject]);
+
+  const handleSaveProject = useCallback(async () => {
+    await persistCurrentProject(true);
+  }, [persistCurrentProject]);
+
+  const handleLoadProjectById = useCallback(
+    async (projectId: string, projectName?: string) => {
+      if (hasUnsavedChangesRef.current) {
+        setPendingReplaceAction({ kind: 'load', projectId, projectName });
+        return;
+      }
+      await performLoadProjectById(projectId);
+    },
+    [performLoadProjectById],
+  );
+
+  const handleExportJSON = useCallback(() => {
+    try {
+      exportProjectToJSON(projectRef.current);
+      pushToast('success', `Exported "${projectRef.current.name}" as JSON.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to export scene JSON.';
+      pushToast('error', msg);
+    }
+  }, [pushToast]);
+
+  const handleImportProjectJSON = useCallback(
+    async (file: File) => {
+      if (hasUnsavedChangesRef.current) {
+        setPendingReplaceAction({ kind: 'import', file });
+        return;
+      }
+      await performImportProjectJSON(file);
+    },
+    [performImportProjectJSON],
+  );
+
+  const executePendingReplaceAction = useCallback(
+    async (action: NonNullable<typeof pendingReplaceAction>) => {
+      if (action.kind === 'new') {
+        performNewProject();
+      } else if (action.kind === 'load') {
+        await performLoadProjectById(action.projectId);
+      } else {
+        await performImportProjectJSON(action.file);
+      }
+    },
+    [performImportProjectJSON, performLoadProjectById, performNewProject],
+  );
+
+  const handleConfirmDiscardAndContinue = useCallback(async () => {
+    const action = pendingReplaceAction;
+    if (!action) return;
+    setPendingReplaceAction(null);
+    await executePendingReplaceAction(action);
+  }, [executePendingReplaceAction, pendingReplaceAction]);
+
+  const handleConfirmSaveAndContinue = useCallback(async () => {
+    const action = pendingReplaceAction;
+    if (!action) return;
+    const ok = await persistCurrentProject(false);
+    if (!ok) return;
+    setPendingReplaceAction(null);
+    await executePendingReplaceAction(action);
+  }, [executePendingReplaceAction, pendingReplaceAction, persistCurrentProject]);
+
+  const handleProjectDeleted = useCallback(
+    (deletedId: string) => {
+      if (deletedId === projectRef.current.id) {
+        lastSavedAssetIdsRef.current = new Set();
+        saveCoordinatorRef.current?.markDirty();
+        pushToast('info', 'The currently open project was deleted from saved storage. Save again to keep a copy.');
+      }
+    },
     [pushToast],
   );
 
@@ -2033,14 +2226,14 @@ export default function App() {
       return { ...prev, timeline: nextTimeline };
     });
     setHasUnsavedChanges(true);
-  }, []);
+  }, [setHasUnsavedChanges]);
 
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setLoadModalOpen(false);
-        setConfirmNewOpen(false);
+        setPendingReplaceAction(null);
         return;
       }
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
@@ -2257,6 +2450,8 @@ export default function App() {
         }}
         hasUnsavedChanges={hasUnsavedChanges}
         isSaving={isSaving}
+        saveStatus={saveStatus}
+        saveErrorMessage={saveErrorMessage}
         onNewProject={handleRequestNewProject}
         onSaveProject={handleSaveProject}
         onOpenLoadModal={() => setLoadModalOpen(true)}
@@ -2472,44 +2667,63 @@ export default function App() {
       <ProjectsModal
         open={loadModalOpen}
         currentProjectId={project.id}
+        protectedAssetIds={collectProjectAssetIds(project)}
         onClose={() => setLoadModalOpen(false)}
         onLoadProject={handleLoadProjectById}
         onImportProjectJSON={handleImportProjectJSON}
+        onProjectDeleted={handleProjectDeleted}
       />
 
-      {/* New Project Unsaved Changes Confirmation Dialog (avoids window.confirm) */}
-      {confirmNewOpen && (
+      {/* Unsaved Changes Confirmation Dialog for New / Load / Import JSON (avoids window.confirm) */}
+      {pendingReplaceAction && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
           role="dialog"
           aria-modal="true"
-          onClick={() => setConfirmNewOpen(false)}
+          onClick={() => setPendingReplaceAction(null)}
         >
           <div
             className="w-full max-w-sm rounded-lg border border-[#353c4a] bg-[#1a1d24] p-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <h2 className="font-display text-sm font-semibold text-[#f0f2f6]">
-              Start a new project?
+              {pendingReplaceAction.kind === 'new'
+                ? 'Start a new project?'
+                : pendingReplaceAction.kind === 'load'
+                  ? 'Load another project?'
+                  : 'Import JSON project?'}
             </h2>
             <p className="mt-1.5 text-xs leading-relaxed text-[#a8b0bf]">
               You have unsaved changes in <strong className="text-[#e8eaee]">{project.name}</strong>.
-              Save first if you want to reopen it later.
+              {pendingReplaceAction.kind === 'load' && pendingReplaceAction.projectName
+                ? ` Opening "${pendingReplaceAction.projectName}" will replace your current workspace.`
+                : pendingReplaceAction.kind === 'import'
+                  ? ` Importing "${pendingReplaceAction.file.name}" will replace your current workspace.`
+                  : ' Starting a new project will replace your current workspace.'}
             </p>
-            <div className="mt-4 flex items-center justify-end gap-2">
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setConfirmNewOpen(false)}
+                onClick={() => setPendingReplaceAction(null)}
                 className="h-8 rounded px-3 text-xs font-medium text-[#b5bcc9] hover:bg-[#252a35] hover:text-white"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={performNewProject}
-                className="h-8 rounded bg-amber-500 px-3 text-xs font-semibold text-[#15171c] hover:bg-amber-400"
+                disabled={isSaving}
+                onClick={handleConfirmDiscardAndContinue}
+                className="h-8 rounded border border-[#3a4252] px-3 text-xs font-medium text-[#e8eaee] hover:bg-[#252a35] disabled:opacity-60"
               >
-                Discard &amp; New
+                Discard
+              </button>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={handleConfirmSaveAndContinue}
+                className="h-8 rounded bg-amber-500 px-3 text-xs font-semibold text-[#15171c] hover:bg-amber-400 disabled:opacity-60"
+              >
+                {isSaving ? 'Saving...' : 'Save & Continue'}
               </button>
             </div>
           </div>

@@ -6,21 +6,28 @@ import { deleteProject, listProjects } from '../storage/projectStore';
 interface ProjectsModalProps {
   open: boolean;
   currentProjectId: string;
+  protectedAssetIds?: Iterable<string>;
   onClose: () => void;
-  onLoadProject: (projectId: string) => void;
+  onLoadProject: (projectId: string, projectName?: string) => void;
   onImportProjectJSON: (file: File) => void;
+  onProjectDeleted?: (projectId: string, result: { deletedAssetIds: string[]; retainedAssetIds: string[] }) => void;
 }
 
 export function ProjectsModal({
   open,
   currentProjectId,
+  protectedAssetIds,
   onClose,
   onLoadProject,
   onImportProjectJSON,
+  onProjectDeleted,
 }: ProjectsModalProps) {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const jsonInputRef = useRef<HTMLInputElement>(null);
 
   const refresh = async () => {
@@ -38,18 +45,34 @@ export function ProjectsModal({
 
   useEffect(() => {
     if (open) {
+      setConfirmDeleteId(null);
+      setNotice(null);
       refresh();
     }
   }, [open]);
 
   if (!open) return null;
 
-  const handleDelete = async (id: string) => {
+  const handleConfirmDelete = async (item: ProjectSummary) => {
+    setDeletingId(item.id);
+    setError(null);
+    setNotice(null);
     try {
-      await deleteProject(id);
+      const result = await deleteProject(item.id, { protectedAssetIds });
+      setConfirmDeleteId(null);
+      onProjectDeleted?.(item.id, result);
       await refresh();
+      if (result.retainedAssetIds.length > 0) {
+        setNotice(
+          `Deleted "${item.name}". Kept ${result.retainedAssetIds.length} shared 3D model${result.retainedAssetIds.length === 1 ? '' : 's'} used elsewhere.`,
+        );
+      } else {
+        setNotice(`Deleted "${item.name}".`);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete saved project.');
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -95,13 +118,19 @@ export function ProjectsModal({
         </div>
 
         <div className="studio-scroll flex-1 overflow-y-auto p-3">
+          {error && (
+            <div className="mb-2 rounded border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+              {error}
+            </div>
+          )}
+          {notice && !error && (
+            <div className="mb-2 rounded border border-emerald-500/35 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
+              {notice}
+            </div>
+          )}
           {loading ? (
             <div className="py-10 text-center text-xs text-[#8f97a8]">
               Reading browser storage...
-            </div>
-          ) : error ? (
-            <div className="rounded border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
-              {error}
             </div>
           ) : projects.length === 0 ? (
             <div className="py-10 text-center text-xs text-[#8f97a8]">
@@ -112,6 +141,8 @@ export function ProjectsModal({
             <ul className="divide-y divide-[#282d39]">
               {projects.map((item) => {
                 const isActive = item.id === currentProjectId;
+                const isConfirming = confirmDeleteId === item.id;
+                const isDeleting = deletingId === item.id;
                 const dateLabel = new Date(item.updatedAt).toLocaleString(undefined, {
                   month: 'short',
                   day: 'numeric',
@@ -121,46 +152,80 @@ export function ProjectsModal({
                 return (
                   <li
                     key={item.id}
-                    className="flex items-center justify-between gap-3 py-2.5 first:pt-1 last:pb-1"
+                    className="py-2.5 first:pt-1 last:pb-1"
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-sm font-medium text-[#e8eaee]">
-                          {item.name}
-                        </span>
-                        {isActive && (
-                          <span className="text-[11px] text-amber-400">Open</span>
-                        )}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="truncate text-sm font-medium text-[#e8eaee]">
+                            {item.name}
+                          </span>
+                          {isActive && (
+                            <span className="text-[11px] text-amber-400">Open</span>
+                          )}
+                        </div>
+                        <div className="font-mono-num mt-0.5 text-[11px] text-[#8d96a8]">
+                          {item.objectCount} {item.objectCount === 1 ? 'object' : 'objects'} ·{' '}
+                          {item.keyframeCount} {item.keyframeCount === 1 ? 'keyframe' : 'keyframes'} ·{' '}
+                          {item.duration}f @ {item.fps}fps · {dateLabel}
+                        </div>
                       </div>
-                      <div className="font-mono-num mt-0.5 text-[11px] text-[#8d96a8]">
-                        {item.objectCount} {item.objectCount === 1 ? 'object' : 'objects'} ·{' '}
-                        {item.keyframeCount} {item.keyframeCount === 1 ? 'keyframe' : 'keyframes'} ·{' '}
-                        {item.duration}f @ {item.fps}fps · {dateLabel}
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isDeleting}
+                          onClick={() => {
+                            onLoadProject(item.id, item.name);
+                            onClose();
+                          }}
+                          className="inline-flex h-8 items-center gap-1.5 rounded bg-amber-500 px-3 text-xs font-semibold text-[#15171c] hover:bg-amber-400 disabled:opacity-60"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                          <span>Open</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isDeleting}
+                          onClick={() => setConfirmDeleteId(isConfirming ? null : item.id)}
+                          aria-label={`Delete ${item.name}`}
+                          title="Delete saved project"
+                          className={`inline-flex h-8 w-8 items-center justify-center rounded border transition-colors disabled:opacity-60 ${
+                            isConfirming
+                              ? 'border-rose-500/70 bg-rose-500/15 text-rose-200'
+                              : 'border-[#323947] text-[#9aa3b5] hover:border-rose-500/60 hover:text-rose-300'
+                          }`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
                       </div>
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onLoadProject(item.id);
-                          onClose();
-                        }}
-                        className="inline-flex h-8 items-center gap-1.5 rounded bg-amber-500 px-3 text-xs font-semibold text-[#15171c] hover:bg-amber-400"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                        <span>Open</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDelete(item.id)}
-                        aria-label={`Delete ${item.name}`}
-                        title="Delete saved project"
-                        className="inline-flex h-8 w-8 items-center justify-center rounded border border-[#323947] text-[#9aa3b5] hover:border-rose-500/60 hover:text-rose-300"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
+                    {isConfirming && (
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-100">
+                        <span className="leading-snug">
+                          Delete <strong>{item.name}</strong>? Shared 3D models used by other projects or the open scene are kept.
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isDeleting}
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="h-7 rounded px-2.5 font-medium text-[#d8dce4] hover:bg-[#252a35] disabled:opacity-60"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isDeleting}
+                            onClick={() => handleConfirmDelete(item)}
+                            className="h-7 rounded bg-rose-600 px-2.5 font-semibold text-white hover:bg-rose-500 disabled:opacity-60"
+                          >
+                            {isDeleting ? 'Deleting...' : 'Delete'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </li>
                 );
               })}
