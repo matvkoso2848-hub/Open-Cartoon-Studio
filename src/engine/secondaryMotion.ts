@@ -41,7 +41,7 @@ import type { PhysicsSolverState } from './characterPhysics';
 
 export type SupportFootId = 'left' | 'right' | 'both' | 'none';
 
-export type SecondaryMotionMode = 'play' | 'scrub' | 'reset';
+export type SecondaryMotionMode = 'play' | 'scrub' | 'reset' | 'step';
 
 export type SecondaryRegionKey = 'torso' | 'head' | 'shoulders' | 'arms' | 'hands';
 
@@ -1462,6 +1462,48 @@ export function createSecondaryMotionState(): SecondaryMotionState {
 }
 
 /**
+ * Zero-allocation copy of a SecondaryMotionState into a pre-allocated checkpoint slot
+ * (or back out of a checkpoint slot) for exact deterministic timeline seeking.
+ */
+export function copySecondaryMotionState(
+  dst: SecondaryMotionState,
+  src: SecondaryMotionState,
+): void {
+  dst.physics.linearVelocity.copy(src.physics.linearVelocity);
+  dst.physics.groundedLeft = src.physics.groundedLeft;
+  dst.physics.groundedRight = src.physics.groundedRight;
+  dst.physics.lastTimestampSec = src.physics.lastTimestampSec;
+  dst.prevHipsWorldPos.copy(src.prevHipsWorldPos);
+  dst.prevHipsWorldVel.copy(src.prevHipsWorldVel);
+  dst.hipsAccelWorld.copy(src.hipsAccelWorld);
+  dst.accumulatorSec = src.accumulatorSec;
+  dst.initialized = src.initialized;
+  dst.totalSubsteps = src.totalSubsteps;
+  dst.hasAppliedAtCurrentTime = src.hasAppliedAtCurrentTime;
+  dst.lastMaxOffsetDeg = src.lastMaxOffsetDeg;
+  dst.lastSubstepCount = src.lastSubstepCount;
+  dst.lastUsedPreroll = src.lastUsedPreroll;
+  dst.fingerOffsets.set(src.fingerOffsets);
+  dst.fingerVelocities.set(src.fingerVelocities);
+  dst.fingerLastAppliedZ.set(src.fingerLastAppliedZ);
+  dst.fingerAuthoredZ.set(src.fingerAuthoredZ);
+  dst.gravityAttenuations.set(src.gravityAttenuations);
+
+  for (let i = 0; i < src.bones.length; i++) {
+    const sb = src.bones[i];
+    const db = dst.bones[i];
+    db.offset.copy(sb.offset);
+    db.velocity.copy(sb.velocity);
+    db.prevAuthoredQuat.copy(sb.prevAuthoredQuat);
+    db.authoredQuat.copy(sb.authoredQuat);
+    db.lastAppliedQuat.copy(sb.lastAppliedQuat);
+    db.lastImpulseLocal.copy(sb.lastImpulseLocal);
+    db.offsetQuat.copy(sb.offsetQuat);
+    db.initialized = sb.initialized;
+  }
+}
+
+/**
  * Resets all dynamic offsets, velocities, and history to clean deterministic rest.
  */
 export function resetSecondaryMotionState(
@@ -2017,6 +2059,23 @@ export function restoreAuthoredSecondaryPose(
 }
 
 /**
+ * Captures the current live authored pose and applies the already-computed spring
+ * offsets from `state` without advancing the simulation (used when rendering exact
+ * intermediate frames between deterministic fixed-step lattice ticks).
+ */
+export function applySecondaryMotionOffsets(
+  objectRoot: THREE.Object3D,
+  rig: InspectedRig,
+  state: SecondaryMotionState,
+): void {
+  const sc = getDynamicsScratch(objectRoot);
+  resolveRigBones(rig, sc);
+  captureAuthoredPose(state, sc, true);
+  applySecondaryMotionToBones(state, sc);
+  objectRoot.updateMatrixWorld(true);
+}
+
+/**
  * Main Stage B entry point: deterministic, frame-rate independent, zero-allocation
  * secondary-motion solver supporting:
  *   - Forward monotonic playback with fixed-timestep accumulation (default 1/60s)
@@ -2103,7 +2162,16 @@ export function solveSecondaryMotionAtTime(
   let substeps = 0;
   let usedPreroll = false;
 
-  if (mode === 'reset') {
+  if (mode === 'step') {
+    // Exact single fixed-step advance on the deterministic simulation lattice (zero accumulator drift)
+    captureAuthoredPose(state, sc, true);
+    state.accumulatorSec = 0;
+    if (!applyToBones) {
+      state.hasAppliedAtCurrentTime = false;
+    }
+    executeFixedSubstep(objectRoot, rig, state, cfg, sc, fixedH, 1);
+    substeps = 1;
+  } else if (mode === 'reset') {
     captureAuthoredPose(state, sc, false);
     resetSecondaryMotionState(state, true);
     executeFixedSubstep(objectRoot, rig, state, cfg, sc, fixedH, 1);

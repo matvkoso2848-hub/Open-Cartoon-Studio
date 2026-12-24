@@ -7,6 +7,8 @@ import {
   CameraPreset,
   CharacterPhysicsSettings,
   CharacterProportions,
+  EmbeddedClipInfo,
+  EmbeddedPlaybackState,
   FacePoseData,
   FacialClipAsset,
   GazeTargetData,
@@ -70,10 +72,9 @@ import { findClipById, getAllClips } from './engine/animationLibrary';
 import {
   bakeLayersToKeyframes,
   createCustomClipFromTrack,
-  evaluateBlendPreview,
   evaluateClipAtLocalFrame,
-  evaluateClipLayersAtFrame,
 } from './engine/clipBlender';
+import { evaluateSceneAtFrame } from './engine/frameEvaluator';
 import { parseGltfBuffer } from './engine/gltfManager';
 import { disposeObjectSubtree } from './engine/proceduralAssets';
 import {
@@ -148,6 +149,12 @@ export default function App() {
   const [coordAxesByObject, setCoordAxesByObject] = useState<Record<string, boolean>>({});
   const [collidersByObject, setCollidersByObject] = useState<Record<string, boolean>>({});
   const [liveBonePose, setLiveBonePose] = useState<BoneTransformData | null>(null);
+  const [embeddedPlaybackByObject, setEmbeddedPlaybackByObject] = useState<
+    Record<string, EmbeddedPlaybackState>
+  >({});
+  const [embeddedClipsByObject, setEmbeddedClipsByObject] = useState<
+    Record<string, EmbeddedClipInfo[]>
+  >({});
 
   // Live A <-> B blend preview state
   const [blendPreviewActive, setBlendPreviewActive] = useState<boolean>(false);
@@ -262,77 +269,45 @@ export default function App() {
       facePoses: Record<string, FacePoseData | null>;
       morphWeights: Record<string, Record<string, number> | null>;
     } => {
-      const transforms: Record<string, TransformData> = {};
-      const bonePoses: Record<string, Record<string, BoneTransformData> | null> = {};
-      const facePoses: Record<string, FacePoseData | null> = {};
-      const morphWeights: Record<string, Record<string, number> | null> = {};
-      const allClips = getAllClips(proj.customClips);
-      const bp = blendPreviewRef.current;
-      const selId = selectedIdRef.current;
+      const evaluated = evaluateSceneAtFrame(proj, frame, {
+        allClips: getAllClips(proj.customClips),
+        blendPreview: blendPreviewRef.current,
+        selectedObjectId: selectedIdRef.current,
+      });
+      return {
+        transforms: evaluated.transforms,
+        bonePoses: evaluated.bonePoses,
+        facePoses: evaluated.facePoses,
+        morphWeights: evaluated.morphWeights,
+      };
+    },
+    [],
+  );
 
-      const fps = Math.max(1, proj.timeline.fps);
-      const timeSec = frame / fps;
-
-      for (let idx = 0; idx < proj.objects.length; idx++) {
-        const obj = proj.objects[idx];
-        const track = proj.tracks[obj.id];
-        const baseT = evaluateTrackAtFrame(track, frame) ?? obj.transform;
-        let nextT = cloneTransform(baseT);
-
-        // Evaluate clip blend (either live A<->B preview on selected character, or clip layer sequence)
-        let clipEval = null;
-        if (bp.active && selId === obj.id && (obj.kind === 'humanoid' || obj.kind === 'gltf')) {
-          const clipA = allClips.find((c) => c.id === bp.clipA);
-          const clipB = allClips.find((c) => c.id === bp.clipB);
-          if (clipA && clipB) {
-            const norm = (frame % 48) / 48;
-            clipEval = evaluateBlendPreview(clipA, clipB, norm, bp.weight);
-          }
-        } else if (obj.clipLayers && obj.clipLayers.length > 0) {
-          clipEval = evaluateClipLayersAtFrame(obj.clipLayers, allClips, frame);
-        }
-
-        if (clipEval) {
-          nextT.position.x += clipEval.rootOffsetPos.x;
-          nextT.position.y += clipEval.rootOffsetPos.y;
-          nextT.position.z += clipEval.rootOffsetPos.z;
-          nextT.rotation.x += clipEval.rootOffsetRot.x;
-          nextT.rotation.y += clipEval.rootOffsetRot.y;
-          nextT.rotation.z += clipEval.rootOffsetRot.z;
-        }
-        transforms[obj.id] = nextT;
-
-        const trackBones = evaluateBonePosesAtFrame(track, frame);
-        if (clipEval && Object.keys(clipEval.bonePoses).length > 0) {
-          bonePoses[obj.id] = trackBones
-            ? { ...clipEval.bonePoses, ...trackBones }
-            : clipEval.bonePoses;
-        } else {
-          bonePoses[obj.id] = trackBones;
-        }
-
-        const baseFace = evaluateCombinedFaceAtFrame(
-          track,
-          frame,
-          clipEval?.facePose ?? obj.facePose ?? null,
-        );
-        const phonemeEval = evaluatePhonemeTrackAtFrame(obj.phonemeTrack, frame);
-        const procOffset = evaluateProceduralFaceOffset(obj.faceSettings, timeSec, idx + 1);
-        const hasProc = Object.keys(procOffset).length > 0;
-        if (baseFace || phonemeEval || hasProc) {
-          facePoses[obj.id] = composeFinalFacePose({
-            basePose: baseFace ?? createDefaultFacePose(),
-            phonemeEval,
-            proceduralOffset: procOffset,
-          });
-        } else {
-          facePoses[obj.id] = null;
-        }
-
-        const trackMorphs = evaluateMorphWeightsAtFrame(track, frame);
-        morphWeights[obj.id] = trackMorphs ?? obj.morphWeights ?? null;
+  const buildDeterministicOptions = useCallback(
+    (
+      proj: StudioProject,
+      frame: number,
+      mode: 'play' | 'scrub' | 'pause' | 'seek' | 'pose',
+    ) => {
+      const objectIndices: Record<string, number> = {};
+      for (let i = 0; i < proj.objects.length; i++) {
+        objectIndices[proj.objects[i].id] = i;
       }
-      return { transforms, bonePoses, facePoses, morphWeights };
+      return {
+        mode,
+        deterministic: {
+          frame,
+          fps: Math.max(1, proj.timeline.fps),
+          durationFrames: Math.max(1, proj.timeline.duration),
+          loop: proj.timeline.loop,
+          allClips: getAllClips(proj.customClips),
+          tracks: proj.tracks,
+          blendPreview: { ...blendPreviewRef.current },
+          selectedObjectId: selectedIdRef.current,
+          objectIndices,
+        },
+      };
     },
     [],
   );
@@ -480,7 +455,12 @@ export default function App() {
         if (isFinal) {
           setIsPlaying(false);
           const frame = Math.round(currentFrameRef.current);
-          let switchedFromClip = false;
+          const controller = controllerRef.current;
+          const hadActiveEmbedded = Boolean(controller?.isEmbeddedClipActive(objectId));
+          const capturedPoses = hadActiveEmbedded
+            ? controller?.captureAndStopEmbeddedClip(objectId, boneName, boneTransform) ?? null
+            : null;
+          let switchedFromClip = hadActiveEmbedded;
           setProject((prev) => {
             const targetObj = prev.objects.find((o) => o.id === objectId);
             if (targetObj?.playEmbeddedClip) {
@@ -494,18 +474,20 @@ export default function App() {
             );
             return {
               ...prev,
-              objects: prev.objects.map((o) =>
-                o.id === objectId
-                  ? {
-                      ...o,
-                      playEmbeddedClip: false,
-                      bonePoses: {
-                        ...(o.bonePoses ?? {}),
-                        [boneName]: cloneBoneTransform(boneTransform),
-                      },
-                    }
-                  : o,
-              ),
+              objects: prev.objects.map((o) => {
+                if (o.id !== objectId) return o;
+                const nextBonePoses = capturedPoses
+                  ? capturedPoses
+                  : {
+                      ...(o.bonePoses ?? {}),
+                      [boneName]: cloneBoneTransform(boneTransform),
+                    };
+                return {
+                  ...o,
+                  playEmbeddedClip: false,
+                  bonePoses: nextBonePoses,
+                };
+              }),
               tracks: shouldUpdateBoneKey
                 ? upsertSingleBoneKeyframe(
                     prev.tracks,
@@ -520,7 +502,7 @@ export default function App() {
             };
           });
           if (switchedFromClip) {
-            pushToast('info', 'Switched GLTF model to manual pose mode.');
+            pushToast('info', 'Captured current pose and switched to manual mode.');
           }
           setHasUnsavedChanges(true);
         }
@@ -535,10 +517,33 @@ export default function App() {
       },
       onAssetMetaUpdate: (objectId, meta) => {
         if (!meta) return;
+        if (meta.embeddedClipInfos) {
+          setEmbeddedClipsByObject((prev) => ({
+            ...prev,
+            [objectId]: meta.embeddedClipInfos ?? [],
+          }));
+        }
         setProject((prev) => ({
           ...prev,
           objects: prev.objects.map((o) => (o.id === objectId ? { ...o, modelMeta: meta } : o)),
         }));
+      },
+      onEmbeddedPlaybackChange: (objectId, state) => {
+        setEmbeddedPlaybackByObject((prev) => {
+          const existing = prev[objectId];
+          if (
+            existing &&
+            existing.clipName === state.clipName &&
+            existing.status === state.status &&
+            existing.timeSec === state.timeSec &&
+            existing.durationSec === state.durationSec &&
+            existing.speed === state.speed &&
+            existing.loop === state.loop
+          ) {
+            return prev;
+          }
+          return { ...prev, [objectId]: state };
+        });
       },
       onAssetLoadError: (_objectId, objectName, reason) => {
         pushToast('error', `Could not restore "${objectName}": ${reason}`);
@@ -583,18 +588,25 @@ export default function App() {
       evaluated.bonePoses,
       evaluated.facePoses,
       evaluated.morphWeights,
-      { mode: isPlayingRef.current ? 'play' : 'pause' },
+      buildDeterministicOptions(
+        project,
+        currentFrameRef.current,
+        isPlayingRef.current ? 'play' : 'pause',
+      ),
     );
   }, [
     project.objects,
     project.tracks,
     project.timeline.fps,
+    project.timeline.duration,
+    project.timeline.loop,
     project.customClips,
     blendPreviewActive,
     blendPreviewA,
     blendPreviewB,
     blendPreviewWeight,
     evaluateAllAtFrame,
+    buildDeterministicOptions,
   ]);
 
   // Sync selection, bone selection, IK handle gizmo target, mode, space, and grid visibility
@@ -658,7 +670,7 @@ export default function App() {
             endEval.bonePoses,
             endEval.facePoses,
             endEval.morphWeights,
-            { mode: 'pause' },
+            buildDeterministicOptions(proj, duration, 'pause'),
           );
           setCurrentFrame(duration);
           const selIdEnd = selectedIdRef.current;
@@ -678,18 +690,7 @@ export default function App() {
         evaluated.bonePoses,
         evaluated.facePoses,
         evaluated.morphWeights,
-        loopWrapped
-          ? {
-              mode: 'seek',
-              poseEvaluator: (objId, sampleTimeSec) => {
-                const rawF = sampleTimeSec * fps;
-                const sf = proj.timeline.loop
-                  ? ((rawF % duration) + duration) % duration
-                  : Math.max(0, Math.min(duration, rawF));
-                return evaluateAllAtFrame(proj, sf).bonePoses[objId] ?? null;
-              },
-            }
-          : { mode: 'play' },
+        buildDeterministicOptions(proj, floatFrame, loopWrapped ? 'seek' : 'play'),
       );
 
       const rounded = Math.round(floatFrame);
@@ -708,7 +709,7 @@ export default function App() {
 
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [isPlaying, evaluateAllAtFrame]);
+  }, [isPlaying, evaluateAllAtFrame, buildDeterministicOptions]);
 
   // Seek playhead smoothly (pauses active playback so manual scrubbing never fights RAF loop)
   const handleSeekFrame = useCallback(
@@ -721,23 +722,13 @@ export default function App() {
       setCurrentFrame(clamped);
       const evaluated = evaluateAllAtFrame(proj, clamped);
       const fps = Math.max(1, proj.timeline.fps);
-      const duration = Math.max(1, proj.timeline.duration);
       controllerRef.current?.applyTimelineTransforms(
         evaluated.transforms,
         clamped / fps,
         evaluated.bonePoses,
         evaluated.facePoses,
         evaluated.morphWeights,
-        {
-          mode: 'scrub',
-          poseEvaluator: (objId, sampleTimeSec) => {
-            const rawF = sampleTimeSec * fps;
-            const sf = proj.timeline.loop
-              ? ((rawF % duration) + duration) % duration
-              : Math.max(0, Math.min(duration, rawF));
-            return evaluateAllAtFrame(proj, sf).bonePoses[objId] ?? null;
-          },
-        },
+        buildDeterministicOptions(proj, clamped, 'scrub'),
       );
 
       const selId = selectedIdRef.current;
@@ -748,7 +739,7 @@ export default function App() {
       }
       setLiveBonePose(null);
     },
-    [evaluateAllAtFrame],
+    [evaluateAllAtFrame, buildDeterministicOptions],
   );
 
   // Add / Remove Keyframe (keyframes selected bone when a bone is active)
@@ -764,22 +755,28 @@ export default function App() {
           rotation: { x: 0, y: 0, z: 0 },
         };
       const mode = projectRef.current.timeline.defaultInterpolation;
-      const switchedFromClip = Boolean(targetObj.playEmbeddedClip);
+      const controller = controllerRef.current;
+      const hadActiveEmbedded = Boolean(controller?.isEmbeddedClipActive(objectId));
+      const capturedPoses = hadActiveEmbedded
+        ? controller?.captureAndStopEmbeddedClip(objectId, boneName, livePose) ?? null
+        : null;
+      const switchedFromClip = hadActiveEmbedded || Boolean(targetObj.playEmbeddedClip);
 
       setProject((prev) => ({
         ...prev,
-        objects: prev.objects.map((o) =>
-          o.id === objectId
-            ? {
-                ...o,
-                playEmbeddedClip: false,
-                bonePoses: {
+        objects: prev.objects.map((o) => {
+          if (o.id !== objectId) return o;
+          return {
+            ...o,
+            playEmbeddedClip: false,
+            bonePoses: capturedPoses
+              ? capturedPoses
+              : {
                   ...(o.bonePoses ?? {}),
                   [boneName]: cloneBoneTransform(livePose),
                 },
-              }
-            : o,
-        ),
+          };
+        }),
         tracks: upsertSingleBoneKeyframe(
           prev.tracks,
           objectId,
@@ -794,7 +791,7 @@ export default function App() {
       pushToast(
         'success',
         switchedFromClip
-          ? `Keyframed ${boneName} at F${frame} (switched to manual pose mode).`
+          ? `Keyframed ${boneName} at F${frame} (pose captured, manual mode).`
           : `Keyframed ${boneName} at frame ${frame}.`,
       );
     },
@@ -813,12 +810,15 @@ export default function App() {
           evaluated.transforms,
           currentFrameRef.current / Math.max(1, nextProj.timeline.fps),
           evaluated.bonePoses,
+          evaluated.facePoses,
+          evaluated.morphWeights,
+          buildDeterministicOptions(nextProj, currentFrameRef.current, 'pause'),
         );
         return nextProj;
       });
       setHasUnsavedChanges(true);
     },
-    [evaluateAllAtFrame],
+    [evaluateAllAtFrame, buildDeterministicOptions],
   );
 
   const handleAddKeyframe = useCallback(() => {
@@ -865,12 +865,15 @@ export default function App() {
           evaluated.transforms,
           currentFrameRef.current / Math.max(1, nextProj.timeline.fps),
           evaluated.bonePoses,
+          evaluated.facePoses,
+          evaluated.morphWeights,
+          buildDeterministicOptions(nextProj, currentFrameRef.current, 'pause'),
         );
         return nextProj;
       });
       setHasUnsavedChanges(true);
     },
-    [evaluateAllAtFrame],
+    [evaluateAllAtFrame, buildDeterministicOptions],
   );
 
   const handleChangeInterpolation = useCallback(
@@ -894,12 +897,15 @@ export default function App() {
           evaluated.transforms,
           currentFrameRef.current / Math.max(1, nextProj.timeline.fps),
           evaluated.bonePoses,
+          evaluated.facePoses,
+          evaluated.morphWeights,
+          buildDeterministicOptions(nextProj, currentFrameRef.current, 'pause'),
         );
         return nextProj;
       });
       setHasUnsavedChanges(true);
     },
-    [evaluateAllAtFrame],
+    [evaluateAllAtFrame, buildDeterministicOptions],
   );
 
   // Scene Object Actions
@@ -963,11 +969,82 @@ export default function App() {
 
   const handleUpdateEmbeddedClip = useCallback(
     (id: string, clipName: string | null, play: boolean) => {
+      if (play) {
+        controllerRef.current?.playEmbeddedClip(id, clipName);
+      } else {
+        controllerRef.current?.stopEmbeddedClip(id);
+      }
       setProject((prev) => ({
         ...prev,
         objects: prev.objects.map((o) =>
           o.id === id ? { ...o, activeClipName: clipName, playEmbeddedClip: play } : o,
         ),
+      }));
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  const handlePlayEmbeddedClip = useCallback(
+    (id: string, clipName?: string | null) => {
+      const controller = controllerRef.current;
+      controller?.playEmbeddedClip(id, clipName);
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) => {
+          if (o.id !== id) return o;
+          const resolvedClip =
+            clipName !== undefined
+              ? clipName
+              : o.activeClipName ?? o.modelMeta?.embeddedAnimations[0] ?? null;
+          return {
+            ...o,
+            activeClipName: resolvedClip,
+            playEmbeddedClip: Boolean(resolvedClip),
+          };
+        }),
+      }));
+      setHasUnsavedChanges(true);
+    },
+    [],
+  );
+
+  const handlePauseEmbeddedClip = useCallback((id: string) => {
+    controllerRef.current?.pauseEmbeddedClip(id);
+  }, []);
+
+  const handleStopEmbeddedClip = useCallback((id: string) => {
+    controllerRef.current?.stopEmbeddedClip(id);
+    setProject((prev) => ({
+      ...prev,
+      objects: prev.objects.map((o) =>
+        o.id === id ? { ...o, playEmbeddedClip: false } : o,
+      ),
+    }));
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleSeekEmbeddedClip = useCallback((id: string, timeSec: number) => {
+    controllerRef.current?.seekEmbeddedClip(id, timeSec);
+  }, []);
+
+  const handleUpdateEmbeddedOptions = useCallback(
+    (id: string, options: { speed?: number; loop?: boolean }) => {
+      controllerRef.current?.setEmbeddedPlaybackOptions(id, options);
+      setProject((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) => {
+          if (o.id !== id) return o;
+          return {
+            ...o,
+            ...(typeof options.speed === 'number'
+              ? { embeddedClipSpeed: Math.max(0.1, Math.min(3, options.speed)) }
+              : {}),
+            ...(typeof options.loop === 'boolean'
+              ? { embeddedClipLoop: options.loop }
+              : {}),
+          };
+        }),
       }));
       setHasUnsavedChanges(true);
     },
@@ -1057,7 +1134,14 @@ export default function App() {
     (objectId: string, boneName: string, pose: BoneTransformData) => {
       setIsPlaying(false);
       setLiveBonePose(pose);
-      controllerRef.current?.setBonePoseImmediate(objectId, boneName, pose);
+      const controller = controllerRef.current;
+      const hadActiveEmbedded = Boolean(controller?.isEmbeddedClipActive(objectId));
+      const capturedPoses = hadActiveEmbedded
+        ? controller?.captureAndStopEmbeddedClip(objectId, boneName, pose) ?? null
+        : null;
+      if (!hadActiveEmbedded) {
+        controller?.setBonePoseImmediate(objectId, boneName, pose);
+      }
       const frame = Math.round(currentFrameRef.current);
       setProject((prev) => {
         const targetObj = prev.objects.find((o) => o.id === objectId);
@@ -1069,18 +1153,19 @@ export default function App() {
         );
         return {
           ...prev,
-          objects: prev.objects.map((o) =>
-            o.id === objectId
-              ? {
-                  ...o,
-                  playEmbeddedClip: false,
-                  bonePoses: {
+          objects: prev.objects.map((o) => {
+            if (o.id !== objectId) return o;
+            return {
+              ...o,
+              playEmbeddedClip: false,
+              bonePoses: capturedPoses
+                ? capturedPoses
+                : {
                     ...(o.bonePoses ?? {}),
                     [boneName]: cloneBoneTransform(pose),
                   },
-                }
-              : o,
-          ),
+            };
+          }),
           tracks: shouldUpdateBoneKey
             ? upsertSingleBoneKeyframe(
                 prev.tracks,
@@ -1094,9 +1179,12 @@ export default function App() {
             : prev.tracks,
         };
       });
+      if (hadActiveEmbedded) {
+        pushToast('info', 'Captured current pose and switched to manual mode.');
+      }
       setHasUnsavedChanges(true);
     },
-    [],
+    [pushToast],
   );
 
   const handleResetBone = useCallback(
@@ -1857,6 +1945,18 @@ export default function App() {
       setSelectedBoneName(null);
       setLiveBonePose(null);
       setLivePreviewTransform(null);
+      setEmbeddedPlaybackByObject((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      setEmbeddedClipsByObject((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       setHasUnsavedChanges(true);
     },
     [],
@@ -1969,12 +2069,20 @@ export default function App() {
         }
 
         setProject((prev) => ({ ...prev, objects: [...prev.objects, newObj] }));
+        if (loaded.meta.embeddedClipInfos) {
+          setEmbeddedClipsByObject((prev) => ({
+            ...prev,
+            [newObj.id]: loaded.meta.embeddedClipInfos ?? [],
+          }));
+        }
         setSelectedId(newObj.id);
         setSelectedBoneName(null);
         setLiveBonePose(null);
         setLivePreviewTransform(null);
         setHasUnsavedChanges(true);
-        if (loaded.meta.hasSkeleton) {
+        if (loaded.meta.embeddedAnimations.length > 0) {
+          setInspectorTab('animation');
+        } else if (loaded.meta.hasSkeleton) {
           setInspectorTab('rig');
         }
 
@@ -2542,6 +2650,13 @@ export default function App() {
     onDeleteCustomClip: handleDeleteCustomClip,
     onUpdateBlendPreview: handleUpdateBlendPreview,
     onApplyClipAtCurrentFrame: handleApplyClipAtCurrentFrame,
+    embeddedClips: selectedObject ? embeddedClipsByObject[selectedObject.id] : undefined,
+    embeddedPlayback: selectedObject ? embeddedPlaybackByObject[selectedObject.id] ?? null : null,
+    onPlayEmbeddedClip: handlePlayEmbeddedClip,
+    onPauseEmbeddedClip: handlePauseEmbeddedClip,
+    onStopEmbeddedClip: handleStopEmbeddedClip,
+    onSeekEmbeddedClip: handleSeekEmbeddedClip,
+    onUpdateEmbeddedOptions: handleUpdateEmbeddedOptions,
   };
 
   return (

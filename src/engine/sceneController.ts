@@ -4,8 +4,13 @@ import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   ActiveRigGizmoTarget,
+  AnimationClipAsset,
+  AnimationTrack,
   BoneTransformData,
   CameraPreset,
+  EmbeddedClipInfo,
+  EmbeddedPlaybackState,
+  EmbeddedPlaybackStatus,
   FacePoseData,
   IKChainId,
   IKTargetData,
@@ -73,6 +78,13 @@ import {
   computeGazeLookForTarget,
   createDefaultFacePose,
 } from './facialRig';
+import {
+  BlendPreviewConfig,
+  CharacterEvaluationCache,
+  createCharacterEvaluationCache,
+  evaluateProceduralCharacterPose,
+  invalidateCharacterEvaluationCache,
+} from './frameEvaluator';
 
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
@@ -101,14 +113,29 @@ export interface SceneControllerCallbacks {
   onContextLost: (lost: boolean) => void;
   onAssetMetaUpdate?: (objectId: string, meta: SceneObjectData['modelMeta']) => void;
   onAssetLoadError?: (objectId: string, objectName: string, reason: string) => void;
+  onEmbeddedPlaybackChange?: (objectId: string, state: EmbeddedPlaybackState) => void;
 }
 
 export type TimelineEvalMode = 'play' | 'scrub' | 'pause' | 'seek' | 'pose';
 
+export interface DeterministicEvalContext {
+  frame: number;
+  fps: number;
+  durationFrames: number;
+  loop: boolean;
+  allClips: AnimationClipAsset[];
+  tracks: Record<string, AnimationTrack>;
+  blendPreview?: BlendPreviewConfig;
+  selectedObjectId: string | null;
+  objectIndices: Record<string, number>;
+}
+
 export interface TimelineEvalOptions {
   mode?: TimelineEvalMode;
   playbackSpeed?: number;
-  /** Optional pose lookup used ONLY during scrub/seek for deterministic bounded pre-roll */
+  /** Authoritative deterministic evaluation context shared by play, scrub, seek, and export */
+  deterministic?: DeterministicEvalContext;
+  /** Optional pose lookup used ONLY during legacy scrub/seek fallback */
   poseEvaluator?: (
     objectId: string,
     sampleTimeSec: number,
@@ -132,6 +159,12 @@ interface ManagedEntry {
   clips: THREE.AnimationClip[];
   activeAction: THREE.AnimationAction | null;
   activeClipKey: string | null;
+  embeddedStatus: EmbeddedPlaybackStatus;
+  embeddedTimeSec: number;
+  embeddedDurationSec: number;
+  embeddedSpeed: number;
+  embeddedLoop: boolean;
+  lastEmbeddedEmitMs?: number;
   rig: InspectedRig | null;
   boneOverlay: BoneOverlayHandle | null;
   coordOverlay: CoordinateDiagnosticHandle | null;
@@ -140,6 +173,7 @@ interface ManagedEntry {
   physicsOverlay: PhysicsDebugOverlayHandle | null;
   secondaryProfile: SecondaryMotionProfile | null;
   secondaryState: SecondaryMotionState | null;
+  evalCache: CharacterEvaluationCache;
   lastPhysicsDragMs?: number;
   ikMarkers: Map<IKChainId, THREE.Mesh>;
   ikPoleMarkers: Map<IKChainId, THREE.Mesh>;
@@ -164,6 +198,7 @@ const _center = new THREE.Vector3();
 const _size = new THREE.Vector3();
 const _headWorldPos = new THREE.Vector3();
 const _headWorldQuat = new THREE.Quaternion();
+const _poseEuler = new THREE.Euler(0, 0, 0, 'XYZ');
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -695,20 +730,34 @@ export class SceneController {
     );
   }
 
-  private readBonePose(entry: ManagedEntry, boneName: string): BoneTransformData | null {
+  private readBonePose(
+    entry: ManagedEntry,
+    boneName: string,
+    captureAllTranslations = false,
+  ): BoneTransformData | null {
     if (!entry.rig) return null;
     const bone = entry.rig.boneMap.get(boneName);
     const info = entry.rig.info.bones.find((b) => b.name === boneName);
     if (!bone || !info) return null;
 
+    let rx = bone.rotation.x;
+    let ry = bone.rotation.y;
+    let rz = bone.rotation.z;
+    if (entry.rig.info.kind === 'gltf_skeleton') {
+      _poseEuler.setFromQuaternion(bone.quaternion, 'XYZ');
+      rx = _poseEuler.x;
+      ry = _poseEuler.y;
+      rz = _poseEuler.z;
+    }
+
     const pose: BoneTransformData = {
       rotation: {
-        x: roundNum(bone.rotation.x * RAD_TO_DEG, 2),
-        y: roundNum(bone.rotation.y * RAD_TO_DEG, 2),
-        z: roundNum(bone.rotation.z * RAD_TO_DEG, 2),
+        x: roundNum(rx * RAD_TO_DEG, 2),
+        y: roundNum(ry * RAD_TO_DEG, 2),
+        z: roundNum(rz * RAD_TO_DEG, 2),
       },
     };
-    if (info.canTranslate) {
+    if (info.canTranslate || (captureAllTranslations && entry.rig.info.kind === 'gltf_skeleton')) {
       pose.position = {
         x: roundNum(bone.position.x, 4),
         y: roundNum(bone.position.y, 4),
@@ -734,7 +783,10 @@ export class SceneController {
       pose.rotation.y * DEG_TO_RAD,
       pose.rotation.z * DEG_TO_RAD,
     );
-    if (pose.position && info.canTranslate) {
+    if (
+      pose.position &&
+      (info.canTranslate || entry.rig.info.kind === 'gltf_skeleton')
+    ) {
       bone.position.set(pose.position.x, pose.position.y, pose.position.z);
     }
   }
@@ -1094,7 +1146,7 @@ export class SceneController {
       entry.data.kind === 'gltf' &&
       resolvedFace &&
       entry.rig?.info.facialMorphSummary &&
-      !entry.data.playEmbeddedClip
+      entry.embeddedStatus === 'stopped'
     ) {
       applyMappedFaceToGLTF(entry.root, resolvedFace, entry.rig.info.facialMorphSummary);
     }
@@ -1111,9 +1163,11 @@ export class SceneController {
     physicsContext?: PhysicsPassContext,
   ): void {
     if (!entry.rig) return;
-    // Let active GLTF embedded clips drive bones unimpeded
-    if (entry.mixer && entry.activeAction && entry.data.playEmbeddedClip) {
+    // Let active or paused GLTF embedded clips hold/drive their exact pose unimpeded
+    if (entry.mixer && entry.activeAction && entry.embeddedStatus !== 'stopped') {
+      entry.root.updateMatrixWorld(true);
       entry.boneOverlay?.update();
+      entry.coordOverlay?.update();
       return;
     }
 
@@ -1328,6 +1382,8 @@ export class SceneController {
         const prevShowSkel = existing.data.showSkeleton;
         const prevClip = existing.data.activeClipName;
         const prevPlay = existing.data.playEmbeddedClip;
+        const prevSpeed = existing.data.embeddedClipSpeed;
+        const prevLoop = existing.data.embeddedClipLoop;
         const prevPoses = existing.data.bonePoses;
         const prevIK = existing.data.ikTargets;
         const prevFace = existing.data.facePose;
@@ -1360,6 +1416,7 @@ export class SceneController {
           }
           invalidateCharacterPhysicsProfile(existing.root);
           invalidateSecondaryMotionProfile(existing.root);
+          invalidateCharacterEvaluationCache(existing.evalCache);
           existing.secondaryProfile = null;
           existing.secondaryState = null;
           this.disposeEntryIKMarkers(existing);
@@ -1407,8 +1464,21 @@ export class SceneController {
         if (prevColor !== objData.color && objData.kind !== 'gltf') {
           applyObjectTint(existing.root, objData.color);
         }
+        if (
+          prevSpeed !== objData.embeddedClipSpeed &&
+          typeof objData.embeddedClipSpeed === 'number' &&
+          Number.isFinite(objData.embeddedClipSpeed)
+        ) {
+          existing.embeddedSpeed = Math.max(0.1, Math.min(3, objData.embeddedClipSpeed));
+        }
+        if (
+          prevLoop !== objData.embeddedClipLoop &&
+          typeof objData.embeddedClipLoop === 'boolean'
+        ) {
+          existing.embeddedLoop = objData.embeddedClipLoop;
+        }
         if (prevClip !== objData.activeClipName || prevPlay !== objData.playEmbeddedClip) {
-          this.syncEmbeddedClip(existing);
+          this.syncEmbeddedClip(existing, false);
         }
         if (
           prevSecondary !== objData.secondaryMotionConfig &&
@@ -1590,6 +1660,13 @@ export class SceneController {
       }
     }
 
+    const initialSpeed =
+      typeof objData.embeddedClipSpeed === 'number' && Number.isFinite(objData.embeddedClipSpeed)
+        ? Math.max(0.1, Math.min(3, objData.embeddedClipSpeed))
+        : 1;
+    const initialLoop =
+      typeof objData.embeddedClipLoop === 'boolean' ? objData.embeddedClipLoop : true;
+
     const entry: ManagedEntry = {
       data: objData,
       root,
@@ -1597,6 +1674,11 @@ export class SceneController {
       clips,
       activeAction: null,
       activeClipKey: null,
+      embeddedStatus: 'stopped',
+      embeddedTimeSec: 0,
+      embeddedDurationSec: 0,
+      embeddedSpeed: initialSpeed,
+      embeddedLoop: initialLoop,
       rig,
       boneOverlay,
       coordOverlay,
@@ -1605,6 +1687,7 @@ export class SceneController {
       physicsOverlay,
       secondaryProfile,
       secondaryState,
+      evalCache: createCharacterEvaluationCache(),
       ikMarkers: new Map(),
       ikPoleMarkers: new Map(),
       lastAnimatedBonePoses: null,
@@ -1612,7 +1695,7 @@ export class SceneController {
       lastAnimatedMorphWeights: null,
     };
     this.entries.set(objData.id, entry);
-    this.syncEmbeddedClip(entry);
+    this.syncEmbeddedClip(entry, true);
 
     if (rig) {
       this.composeEntryPose(entry, null, {
@@ -1631,35 +1714,98 @@ export class SceneController {
     this.updateSelectionHelper();
   }
 
-  private syncEmbeddedClip(entry: ManagedEntry): void {
-    if (!entry.mixer || entry.clips.length === 0) return;
+  private getClipDisplayName(clip: THREE.AnimationClip): string {
+    return clip.name || 'Unnamed Clip';
+  }
 
-    const clipName = entry.data.activeClipName ?? entry.clips[0]?.name ?? null;
-    const shouldPlay = Boolean(entry.data.playEmbeddedClip && clipName);
+  private findEmbeddedClip(entry: ManagedEntry, clipName: string | null): THREE.AnimationClip | null {
+    if (entry.clips.length === 0) return null;
+    if (!clipName) return entry.clips[0];
+    return entry.clips.find((c) => this.getClipDisplayName(c) === clipName) ?? entry.clips[0];
+  }
 
-    if (!shouldPlay) {
-      if (entry.activeAction) {
-        entry.activeAction.stop();
-        entry.activeAction = null;
-        entry.activeClipKey = null;
+  private buildEmbeddedPlaybackState(entry: ManagedEntry): EmbeddedPlaybackState {
+    return {
+      status: entry.embeddedStatus,
+      clipName: entry.activeClipKey ?? entry.data.activeClipName ?? null,
+      timeSec: roundNum(entry.embeddedTimeSec, 3),
+      durationSec: roundNum(entry.embeddedDurationSec, 3),
+      speed: roundNum(entry.embeddedSpeed, 2),
+      loop: entry.embeddedLoop,
+    };
+  }
+
+  private emitEmbeddedPlaybackState(
+    objectId: string,
+    entry: ManagedEntry,
+    force = false,
+  ): void {
+    if (!this.callbacks.onEmbeddedPlaybackChange || entry.data.kind !== 'gltf') return;
+    const now = performance.now();
+    if (!force && entry.lastEmbeddedEmitMs !== undefined && now - entry.lastEmbeddedEmitMs < 95) {
+      return;
+    }
+    entry.lastEmbeddedEmitMs = now;
+    this.callbacks.onEmbeddedPlaybackChange(objectId, this.buildEmbeddedPlaybackState(entry));
+  }
+
+  private syncEmbeddedClip(entry: ManagedEntry, isInitialMount = false): void {
+    if (!entry.mixer || entry.clips.length === 0) {
+      if (isInitialMount && entry.data.kind === 'gltf') {
+        this.emitEmbeddedPlaybackState(entry.data.id, entry, true);
       }
       return;
     }
 
-    if (entry.activeClipKey !== clipName) {
-      entry.mixer.stopAllAction();
-      const clip =
-        entry.clips.find((c) => (c.name || 'Unnamed Clip') === clipName) ?? entry.clips[0];
-      if (!clip) return;
-      const action = entry.mixer.clipAction(clip);
-      action.reset().play();
-      entry.activeAction = action;
-      entry.activeClipKey = clipName;
+    const requestedName = entry.data.activeClipName ?? this.getClipDisplayName(entry.clips[0]);
+    const shouldPlay = Boolean(entry.data.playEmbeddedClip && requestedName);
+
+    if (!shouldPlay) {
+      const hadActive = Boolean(entry.activeAction || entry.embeddedStatus !== 'stopped');
+      if (entry.activeAction) {
+        entry.activeAction.stop();
+        entry.mixer.stopAllAction();
+        entry.activeAction = null;
+        entry.activeClipKey = null;
+      }
+      entry.embeddedStatus = 'stopped';
+      entry.embeddedTimeSec = 0;
+      if (hadActive || isInitialMount) {
+        this.emitEmbeddedPlaybackState(entry.data.id, entry, true);
+      }
+      return;
     }
 
-    if (entry.mixer && entry.activeAction) {
-      entry.mixer.setTime(this.currentTimelineSeconds);
+    const clipChanged = entry.activeClipKey !== requestedName;
+    const clip = this.findEmbeddedClip(entry, requestedName);
+    if (!clip) return;
+    const resolvedName = this.getClipDisplayName(clip);
+    const clipDuration = Number.isFinite(clip.duration) ? Math.max(0, clip.duration) : 0;
+
+    if (clipChanged || !entry.activeAction) {
+      entry.mixer.stopAllAction();
+      const action = entry.mixer.clipAction(clip);
+      action.setLoop(THREE.LoopRepeat, Infinity);
+      action.clampWhenFinished = false;
+      action.setEffectiveTimeScale(1);
+      action.setEffectiveWeight(1);
+      action.reset().play();
+      entry.activeAction = action;
+      entry.activeClipKey = resolvedName;
+      entry.embeddedDurationSec = clipDuration;
+      entry.embeddedTimeSec = 0;
     }
+
+    if (isInitialMount || clipChanged || entry.embeddedStatus === 'stopped') {
+      entry.embeddedStatus = 'playing';
+      this.lastClockMs = performance.now();
+    }
+
+    entry.mixer.setTime(entry.embeddedTimeSec);
+    entry.root.updateMatrixWorld(true);
+    entry.boneOverlay?.update();
+    entry.coordOverlay?.update();
+    this.emitEmbeddedPlaybackState(entry.data.id, entry, true);
   }
 
   /**
@@ -1695,17 +1841,34 @@ export class SceneController {
         entry.lastAnimatedMorphWeights = morphWeightsByObject[id] ?? null;
       }
 
-      if (entry.mixer && entry.activeAction && entry.data.playEmbeddedClip) {
-        const clipDuration = entry.activeAction.getClip().duration;
-        const t = clipDuration > 0 ? timeSeconds % clipDuration : 0;
-        entry.mixer.setTime(t);
-        entry.boneOverlay?.update();
-        entry.coordOverlay?.update();
-        this.applyEntryFaceAndMorphs(
-          entry,
-          entry.lastAnimatedFacePose,
-          entry.lastAnimatedMorphWeights,
-        );
+      const isDraggingThisBone =
+        this.isDraggingGizmo &&
+        this.selectedId === id &&
+        Boolean(this.selectedBoneName);
+
+      if (entry.mixer && entry.activeAction && entry.embeddedStatus !== 'stopped') {
+        // Never overwrite bones while the user is actively dragging a bone gizmo,
+        // and never let the global 120-frame timeline cut off independent GLB playback.
+        if (!isDraggingThisBone && (evalMode === 'scrub' || evalMode === 'seek')) {
+          const clipDuration = entry.embeddedDurationSec;
+          const t =
+            clipDuration > 0
+              ? entry.embeddedLoop
+                ? ((timeSeconds % clipDuration) + clipDuration) % clipDuration
+                : Math.min(clipDuration, Math.max(0, timeSeconds))
+              : 0;
+          entry.embeddedTimeSec = t;
+          entry.mixer.setTime(t);
+          entry.root.updateMatrixWorld(true);
+          entry.boneOverlay?.update();
+          entry.coordOverlay?.update();
+          this.applyEntryFaceAndMorphs(
+            entry,
+            entry.lastAnimatedFacePose,
+            entry.lastAnimatedMorphWeights,
+          );
+          this.emitEmbeddedPlaybackState(id, entry, true);
+        }
       } else if (entry.rig && bonePosesByObject && id in bonePosesByObject) {
         const animatedBones = bonePosesByObject[id] ?? null;
         entry.lastAnimatedBonePoses = animatedBones;
@@ -1716,11 +1879,75 @@ export class SceneController {
             this.activeGizmoTarget.kind === 'ikTarget' ||
             this.activeGizmoTarget.kind === 'ikPole');
         if (!isDraggingRigHandle) {
-          this.composeEntryPose(entry, animatedBones, {
-            mode: evalMode,
-            timeSec: timeSeconds,
-            poseEvaluator: options?.poseEvaluator,
-          });
+          const det = options?.deterministic;
+          if (
+            det &&
+            entry.rig.info.kind === 'humanoid_procedural' &&
+            entry.physicsProfile &&
+            entry.physicsState
+          ) {
+            if (entry.data.secondaryMotionConfig?.enabled && !entry.secondaryProfile) {
+              entry.secondaryProfile = getSecondaryMotionProfile(entry.root, entry.rig);
+            }
+            if (entry.data.secondaryMotionConfig?.enabled && !entry.secondaryState) {
+              entry.secondaryState = createSecondaryMotionState();
+            }
+            const preEval =
+              next
+                ? {
+                    transform: next,
+                    bonePoses: animatedBones,
+                    facePose: entry.lastAnimatedFacePose,
+                    morphWeights: entry.lastAnimatedMorphWeights,
+                  }
+                : undefined;
+            const detResult = evaluateProceduralCharacterPose(
+              entry.root,
+              entry.rig,
+              entry.data,
+              det.tracks[id],
+              entry.physicsProfile,
+              entry.physicsState,
+              entry.secondaryProfile,
+              entry.secondaryState,
+              entry.evalCache,
+              {
+                frame: det.frame,
+                fps: det.fps,
+                durationFrames: det.durationFrames,
+                loop: det.loop,
+                objectIndex: det.objectIndices[id] ?? 0,
+                allClips: det.allClips,
+                blendPreview: det.blendPreview,
+                isSelected: det.selectedObjectId === id,
+                isDirectManipulation: evalMode === 'pose',
+                preEvaluatedFrame: preEval,
+                applyFaceAndMorphs: false,
+                onPoseSource: (src) => {
+                  entry.lastPoseSource = src;
+                },
+              },
+            );
+            // Apply face, gaze (against final post-physics Head), and morphs consistently
+            this.applyEntryFaceAndMorphs(
+              entry,
+              detResult.evaluated.facePose,
+              detResult.evaluated.morphWeights,
+            );
+            if (entry.physicsOverlay?.group.visible && entry.physicsProfile) {
+              entry.physicsOverlay.setProfile(entry.physicsProfile);
+              entry.physicsOverlay.update(entry.data.physicsConfig);
+            }
+            this.syncEntryIKMarkers(entry);
+            entry.boneOverlay?.update();
+            entry.coordOverlay?.update();
+          } else {
+            this.composeEntryPose(entry, animatedBones, {
+              mode: evalMode,
+              timeSec: timeSeconds,
+              poseEvaluator: options?.poseEvaluator,
+            });
+          }
         }
       } else {
         this.applyEntryFaceAndMorphs(
@@ -1801,12 +2028,232 @@ export class SceneController {
   public getAllLiveBonePoses(objectId: string): Record<string, BoneTransformData> | null {
     const entry = this.entries.get(objectId);
     if (!entry || !entry.rig) return null;
+    const captureAllTranslations = entry.rig.info.kind === 'gltf_skeleton';
     const out: Record<string, BoneTransformData> = {};
     for (const info of entry.rig.info.bones) {
-      const pose = this.readBonePose(entry, info.name);
+      const pose = this.readBonePose(entry, info.name, captureAllTranslations);
       if (pose) out[info.name] = pose;
     }
     return out;
+  }
+
+  public isEmbeddedClipActive(objectId: string): boolean {
+    const entry = this.entries.get(objectId);
+    return Boolean(entry && entry.mixer && entry.activeAction && entry.embeddedStatus !== 'stopped');
+  }
+
+  public getEmbeddedClips(objectId: string): EmbeddedClipInfo[] {
+    const entry = this.entries.get(objectId);
+    if (!entry) return [];
+    return entry.clips.map((clip) => ({
+      name: this.getClipDisplayName(clip),
+      duration: Number.isFinite(clip.duration) ? Math.max(0, roundNum(clip.duration, 3)) : 0,
+    }));
+  }
+
+  public getEmbeddedPlaybackState(objectId: string): EmbeddedPlaybackState | null {
+    const entry = this.entries.get(objectId);
+    if (!entry || entry.data.kind !== 'gltf') return null;
+    return this.buildEmbeddedPlaybackState(entry);
+  }
+
+  public playEmbeddedClip(objectId: string, clipName?: string | null): void {
+    const entry = this.entries.get(objectId);
+    if (!entry || !entry.mixer || entry.clips.length === 0) return;
+
+    const targetName =
+      clipName !== undefined
+        ? clipName
+        : entry.activeClipKey ?? entry.data.activeClipName ?? this.getClipDisplayName(entry.clips[0]);
+    const clip = this.findEmbeddedClip(entry, targetName);
+    if (!clip) return;
+    const resolvedName = this.getClipDisplayName(clip);
+    const clipDuration = Number.isFinite(clip.duration) ? Math.max(0, clip.duration) : 0;
+
+    const isSameClip = entry.activeClipKey === resolvedName && Boolean(entry.activeAction);
+    const wasPaused = isSameClip && entry.embeddedStatus === 'paused';
+    const reachedEnd =
+      clipDuration > 0 && entry.embeddedTimeSec >= Math.max(0, clipDuration - 1e-4);
+
+    if (!isSameClip) {
+      entry.mixer.stopAllAction();
+      const action = entry.mixer.clipAction(clip);
+      action.setLoop(THREE.LoopRepeat, Infinity);
+      action.clampWhenFinished = false;
+      action.setEffectiveTimeScale(1);
+      action.setEffectiveWeight(1);
+      action.reset().play();
+      entry.activeAction = action;
+      entry.activeClipKey = resolvedName;
+      entry.embeddedDurationSec = clipDuration;
+      entry.embeddedTimeSec = 0;
+    } else if (!wasPaused || reachedEnd) {
+      entry.embeddedTimeSec = 0;
+    }
+
+    entry.embeddedStatus = 'playing';
+    entry.data = {
+      ...entry.data,
+      activeClipName: resolvedName,
+      playEmbeddedClip: true,
+    };
+    entry.mixer.setTime(entry.embeddedTimeSec);
+    entry.root.updateMatrixWorld(true);
+    entry.boneOverlay?.update();
+    entry.coordOverlay?.update();
+    this.updateSelectionHelper();
+    this.lastClockMs = performance.now();
+    this.emitEmbeddedPlaybackState(objectId, entry, true);
+    this.requestRender();
+  }
+
+  public pauseEmbeddedClip(objectId: string): void {
+    const entry = this.entries.get(objectId);
+    if (!entry || !entry.mixer || !entry.activeAction) return;
+    if (entry.embeddedStatus === 'stopped') return;
+    entry.embeddedStatus = 'paused';
+    // Hold exact current mixer pose
+    entry.mixer.setTime(entry.embeddedTimeSec);
+    entry.root.updateMatrixWorld(true);
+    entry.boneOverlay?.update();
+    entry.coordOverlay?.update();
+    this.emitEmbeddedPlaybackState(objectId, entry, true);
+    this.requestRender();
+  }
+
+  public stopEmbeddedClip(objectId: string): void {
+    const entry = this.entries.get(objectId);
+    if (!entry) return;
+    if (entry.activeAction) {
+      entry.activeAction.stop();
+      entry.mixer?.stopAllAction();
+      entry.activeAction = null;
+      entry.activeClipKey = null;
+    }
+    entry.embeddedStatus = 'stopped';
+    entry.embeddedTimeSec = 0;
+    entry.data = {
+      ...entry.data,
+      playEmbeddedClip: false,
+    };
+    if (entry.rig) {
+      this.composeEntryPose(entry, entry.lastAnimatedBonePoses, {
+        mode: 'pause',
+        timeSec: this.currentTimelineSeconds,
+      });
+    }
+    this.updateSelectionHelper();
+    this.emitEmbeddedPlaybackState(objectId, entry, true);
+    this.requestRender();
+  }
+
+  public seekEmbeddedClip(objectId: string, timeSec: number): void {
+    const entry = this.entries.get(objectId);
+    if (!entry || !entry.mixer || entry.clips.length === 0) return;
+
+    if (!entry.activeAction) {
+      const targetName =
+        entry.data.activeClipName ?? this.getClipDisplayName(entry.clips[0]);
+      const clip = this.findEmbeddedClip(entry, targetName);
+      if (!clip) return;
+      const action = entry.mixer.clipAction(clip);
+      action.setLoop(THREE.LoopRepeat, Infinity);
+      action.clampWhenFinished = false;
+      action.setEffectiveTimeScale(1);
+      action.setEffectiveWeight(1);
+      action.reset().play();
+      entry.activeAction = action;
+      entry.activeClipKey = this.getClipDisplayName(clip);
+      entry.embeddedDurationSec = Number.isFinite(clip.duration)
+        ? Math.max(0, clip.duration)
+        : 0;
+      entry.embeddedStatus = 'paused';
+      entry.data = {
+        ...entry.data,
+        activeClipName: entry.activeClipKey,
+        playEmbeddedClip: true,
+      };
+    }
+
+    const dur = entry.embeddedDurationSec;
+    const clamped = Number.isFinite(timeSec)
+      ? dur > 0
+        ? Math.min(dur, Math.max(0, timeSec))
+        : 0
+      : 0;
+    entry.embeddedTimeSec = clamped;
+    entry.mixer.setTime(clamped);
+    entry.root.updateMatrixWorld(true);
+    entry.boneOverlay?.update();
+    entry.coordOverlay?.update();
+    this.updateSelectionHelper();
+    this.emitEmbeddedPlaybackState(objectId, entry, true);
+    this.requestRender();
+  }
+
+  public setEmbeddedPlaybackOptions(
+    objectId: string,
+    options: { speed?: number; loop?: boolean },
+  ): void {
+    const entry = this.entries.get(objectId);
+    if (!entry || entry.data.kind !== 'gltf') return;
+    if (typeof options.speed === 'number' && Number.isFinite(options.speed)) {
+      entry.embeddedSpeed = Math.max(0.1, Math.min(3, options.speed));
+      entry.data = { ...entry.data, embeddedClipSpeed: entry.embeddedSpeed };
+    }
+    if (typeof options.loop === 'boolean') {
+      entry.embeddedLoop = options.loop;
+      entry.data = { ...entry.data, embeddedClipLoop: entry.embeddedLoop };
+    }
+    this.emitEmbeddedPlaybackState(objectId, entry, true);
+    this.requestRender();
+  }
+
+  /**
+   * Captures the complete current pose (all rotations and translations for GLTF skeletons),
+   * stops the embedded animation without snapping unedited bones to rest, and applies an
+   * optional override for the bone being edited.
+   */
+  public captureAndStopEmbeddedClip(
+    objectId: string,
+    overrideBoneName?: string,
+    overridePose?: BoneTransformData,
+  ): Record<string, BoneTransformData> | null {
+    const entry = this.entries.get(objectId);
+    if (!entry || !entry.rig) return null;
+
+    const captured = this.getAllLiveBonePoses(objectId);
+    if (!captured) return null;
+    if (overrideBoneName && overridePose) {
+      captured[overrideBoneName] = {
+        rotation: { ...overridePose.rotation },
+        ...(overridePose.position ? { position: { ...overridePose.position } } : {}),
+      };
+    }
+
+    if (entry.activeAction) {
+      entry.activeAction.stop();
+      entry.mixer?.stopAllAction();
+      entry.activeAction = null;
+      entry.activeClipKey = null;
+    }
+    entry.embeddedStatus = 'stopped';
+    entry.embeddedTimeSec = 0;
+    entry.data = {
+      ...entry.data,
+      playEmbeddedClip: false,
+      bonePoses: captured,
+    };
+
+    this.composeEntryPose(entry, null, {
+      mode: 'pose',
+      timeSec: this.currentTimelineSeconds,
+      isDirectManipulation: true,
+    });
+    this.updateSelectionHelper();
+    this.emitEmbeddedPlaybackState(objectId, entry, true);
+    this.requestRender();
+    return captured;
   }
 
   public getBoneRestPose(objectId: string, boneName: string): BoneTransformData | null {
@@ -2195,6 +2642,60 @@ export class SceneController {
         }
       }
 
+      // Independent embedded GLB animation playback loop (decoupled from global timeline)
+      this.entries.forEach((entry, id) => {
+        if (!entry.mixer || !entry.activeAction || entry.embeddedStatus !== 'playing') {
+          return;
+        }
+        const isDraggingThisBone =
+          this.isDraggingGizmo &&
+          this.selectedId === id &&
+          Boolean(this.selectedBoneName);
+        if (isDraggingThisBone) {
+          keepAnimating = true;
+          return;
+        }
+        const dur = entry.embeddedDurationSec;
+        if (dur > 0) {
+          let nextT = entry.embeddedTimeSec + dt * entry.embeddedSpeed;
+          if (entry.embeddedLoop) {
+            nextT = nextT % dur;
+            keepAnimating = true;
+          } else if (nextT >= dur) {
+            nextT = dur;
+            entry.embeddedStatus = 'paused';
+            entry.embeddedTimeSec = nextT;
+            entry.mixer.setTime(nextT);
+            entry.root.updateMatrixWorld(true);
+            entry.boneOverlay?.update();
+            entry.coordOverlay?.update();
+            this.applyEntryFaceAndMorphs(
+              entry,
+              entry.lastAnimatedFacePose,
+              entry.lastAnimatedMorphWeights,
+            );
+            this.emitEmbeddedPlaybackState(id, entry, true);
+            return;
+          } else {
+            keepAnimating = true;
+          }
+          entry.embeddedTimeSec = nextT;
+        } else {
+          entry.embeddedTimeSec += dt * entry.embeddedSpeed;
+          keepAnimating = true;
+        }
+        entry.mixer.setTime(entry.embeddedTimeSec);
+        entry.root.updateMatrixWorld(true);
+        entry.boneOverlay?.update();
+        entry.coordOverlay?.update();
+        this.applyEntryFaceAndMorphs(
+          entry,
+          entry.lastAnimatedFacePose,
+          entry.lastAnimatedMorphWeights,
+        );
+        this.emitEmbeddedPlaybackState(id, entry, false);
+      });
+
       this.orbit.update();
 
       this.renderer.render(this.scene, this.camera);
@@ -2243,6 +2744,7 @@ export class SceneController {
       }
       invalidateCharacterPhysicsProfile(entry.root);
       invalidateSecondaryMotionProfile(entry.root);
+      invalidateCharacterEvaluationCache(entry.evalCache);
       entry.physicsProfile = null;
       entry.physicsState = null;
       entry.secondaryProfile = null;

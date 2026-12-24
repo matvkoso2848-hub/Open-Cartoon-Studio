@@ -134,6 +134,7 @@ export async function parseGltfBuffer(
   const ext = fileName.toLowerCase().endsWith('.gltf') ? 'gltf' : 'glb';
   const assetInfo = (gltf.asset ?? {}) as { generator?: string };
 
+  const clips = gltf.animations ?? [];
   const meta: ModelMetadata = {
     fileName,
     format: ext,
@@ -143,7 +144,11 @@ export async function parseGltfBuffer(
     vertexCount: stats.vertexCount,
     triangleCount: stats.triangleCount,
     bounds: stats.bounds,
-    embeddedAnimations: (gltf.animations ?? []).map((clip) => clip.name || 'Unnamed Clip'),
+    embeddedAnimations: clips.map((clip) => clip.name || 'Unnamed Clip'),
+    embeddedClipInfos: clips.map((clip) => ({
+      name: clip.name || 'Unnamed Clip',
+      duration: Number.isFinite(clip.duration) ? Math.max(0, clip.duration) : 0,
+    })),
     assetGenerator: assetInfo.generator,
     hasSkeleton: Boolean(inspectedRig),
     boneCount: inspectedRig?.info.boneCount ?? 0,

@@ -295,11 +295,29 @@ export interface ModelMetadata {
   triangleCount: number;
   bounds: Vec3;
   embeddedAnimations: string[];
+  /** Embedded clip names and durations in seconds (P0 GLB animation support) */
+  embeddedClipInfos?: EmbeddedClipInfo[];
   assetGenerator?: string;
   boneCount?: number;
   hasSkeleton?: boolean;
   hasSkinning?: boolean;
   morphTargetCount?: number;
+}
+
+export interface EmbeddedClipInfo {
+  name: string;
+  duration: number;
+}
+
+export type EmbeddedPlaybackStatus = 'stopped' | 'playing' | 'paused';
+
+export interface EmbeddedPlaybackState {
+  status: EmbeddedPlaybackStatus;
+  clipName: string | null;
+  timeSec: number;
+  durationSec: number;
+  speed: number;
+  loop: boolean;
 }
 
 export interface SceneObjectData {
@@ -318,6 +336,10 @@ export interface SceneObjectData {
   /** Selected embedded animation clip name for GLTF playback */
   activeClipName?: string | null;
   playEmbeddedClip?: boolean;
+  /** Optional playback speed multiplier for embedded GLTF clips */
+  embeddedClipSpeed?: number;
+  /** Optional loop toggle for embedded GLTF clips (defaults to true) */
+  embeddedClipLoop?: boolean;
   /** Whether the 3D skeleton overlay is shown for this rigged character */
   showSkeleton?: boolean;
   /** Resting / manually posed local bone transforms (Version 0.2+) */

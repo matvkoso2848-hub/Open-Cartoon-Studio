@@ -19,6 +19,8 @@ import {
   CharacterPhysicsSettings,
   SecondaryMotionSettings,
   CharacterProportions,
+  EmbeddedClipInfo,
+  EmbeddedPlaybackState,
   FacePoseData,
   FacialClipAsset,
   GazeTargetData,
@@ -136,6 +138,16 @@ interface PropertiesPanelProps {
     weight?: number;
   }) => void;
   onApplyClipAtCurrentFrame: (objectId: string, clipId: string) => void;
+  embeddedClips?: EmbeddedClipInfo[];
+  embeddedPlayback?: EmbeddedPlaybackState | null;
+  onPlayEmbeddedClip?: (objectId: string, clipName?: string | null) => void;
+  onPauseEmbeddedClip?: (objectId: string) => void;
+  onStopEmbeddedClip?: (objectId: string) => void;
+  onSeekEmbeddedClip?: (objectId: string, timeSec: number) => void;
+  onUpdateEmbeddedOptions?: (
+    objectId: string,
+    options: { speed?: number; loop?: boolean },
+  ) => void;
 }
 
 const COLOR_SWATCHES = [
@@ -334,6 +346,13 @@ export function PropertiesPanel({
   onDeleteCustomClip,
   onUpdateBlendPreview,
   onApplyClipAtCurrentFrame,
+  embeddedClips,
+  embeddedPlayback,
+  onPlayEmbeddedClip,
+  onPauseEmbeddedClip,
+  onStopEmbeddedClip,
+  onSeekEmbeddedClip,
+  onUpdateEmbeddedOptions,
 }: PropertiesPanelProps) {
   if (!selectedObject || !displayTransform) {
     return (
@@ -522,6 +541,13 @@ export function PropertiesPanel({
           onDeleteCustomClip={onDeleteCustomClip}
           onUpdateBlendPreview={onUpdateBlendPreview}
           onApplyClipAtCurrentFrame={onApplyClipAtCurrentFrame}
+          embeddedClips={embeddedClips}
+          embeddedPlayback={embeddedPlayback}
+          onPlayEmbeddedClip={onPlayEmbeddedClip}
+          onPauseEmbeddedClip={onPauseEmbeddedClip}
+          onStopEmbeddedClip={onStopEmbeddedClip}
+          onSeekEmbeddedClip={onSeekEmbeddedClip}
+          onUpdateEmbeddedOptions={onUpdateEmbeddedOptions}
         />
       ) : (
       /* Scrollable Inspector Body */
@@ -797,53 +823,81 @@ export function PropertiesPanel({
             </dl>
 
             {/* Embedded GLTF Animation Clip Controls */}
-            {meta.embeddedAnimations.length > 0 && (
-              <div className="mt-3 border-t border-[#282e39] pt-2.5">
-                <div className="mb-1.5 text-[11px] text-[#9aa3b5]">Embedded Animations</div>
-                <div className="flex items-center gap-1.5">
-                  <select
-                    aria-label="Embedded GLTF animation clip"
-                    value={selectedObject.activeClipName ?? meta.embeddedAnimations[0]}
-                    onChange={(e) =>
-                      onUpdateEmbeddedClip(
-                        selectedObject.id,
-                        e.target.value,
-                        Boolean(selectedObject.playEmbeddedClip),
-                      )
-                    }
-                    className="h-8 min-w-0 flex-1 rounded border border-[#2f3644] bg-[#14171d] px-2 text-xs text-[#e6e9ef] outline-none focus:border-amber-500"
-                  >
-                    {meta.embeddedAnimations.map((clipName) => (
-                      <option key={clipName} value={clipName}>
-                        {clipName}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onUpdateEmbeddedClip(
-                        selectedObject.id,
-                        selectedObject.activeClipName ?? meta.embeddedAnimations[0],
-                        !selectedObject.playEmbeddedClip,
-                      )
-                    }
-                    title={selectedObject.playEmbeddedClip ? 'Stop embedded clip' : 'Preview embedded clip with timeline'}
-                    className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded border transition-colors ${
-                      selectedObject.playEmbeddedClip
-                        ? 'border-amber-500 bg-amber-500 text-[#15171c]'
-                        : 'border-[#2f3644] bg-[#222732] text-[#cfd4de] hover:text-white'
-                    }`}
-                  >
-                    {selectedObject.playEmbeddedClip ? (
-                      <Pause className="h-3.5 w-3.5" />
-                    ) : (
-                      <Play className="h-3.5 w-3.5" />
-                    )}
-                  </button>
+            {meta.embeddedAnimations.length > 0 && (() => {
+              const infoStatus =
+                embeddedPlayback?.status ??
+                (selectedObject.playEmbeddedClip ? 'playing' : 'stopped');
+              const infoClip =
+                embeddedPlayback?.clipName ??
+                selectedObject.activeClipName ??
+                meta.embeddedAnimations[0];
+              const isPlayingInfo = infoStatus === 'playing';
+              return (
+                <div className="mt-3 border-t border-[#282e39] pt-2.5">
+                  <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                    <span className="text-[#9aa3b5]">
+                      Embedded Animations ({meta.embeddedAnimations.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onChangeInspectorTab('animation')}
+                      className="text-[10px] font-medium text-amber-400 hover:text-amber-300"
+                    >
+                      Open Clips
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label="Embedded GLTF animation clip"
+                      value={infoClip}
+                      onChange={(e) => {
+                        const nextClip = e.target.value;
+                        if (onPlayEmbeddedClip && isPlayingInfo) {
+                          onPlayEmbeddedClip(selectedObject.id, nextClip);
+                        } else {
+                          onUpdateEmbeddedClip(selectedObject.id, nextClip, isPlayingInfo);
+                        }
+                      }}
+                      className="h-8 min-w-0 flex-1 rounded border border-[#2f3644] bg-[#14171d] px-2 text-xs text-[#e6e9ef] outline-none focus:border-amber-500"
+                    >
+                      {meta.embeddedAnimations.map((clipName) => (
+                        <option key={clipName} value={clipName}>
+                          {clipName}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isPlayingInfo && onPauseEmbeddedClip) {
+                          onPauseEmbeddedClip(selectedObject.id);
+                        } else if (!isPlayingInfo && onPlayEmbeddedClip) {
+                          onPlayEmbeddedClip(selectedObject.id, infoClip);
+                        } else {
+                          onUpdateEmbeddedClip(selectedObject.id, infoClip, !isPlayingInfo);
+                        }
+                      }}
+                      title={
+                        isPlayingInfo
+                          ? 'Pause embedded clip'
+                          : 'Play embedded clip independently'
+                      }
+                      className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded border transition-colors ${
+                        isPlayingInfo
+                          ? 'border-amber-500 bg-amber-500 text-[#15171c]'
+                          : 'border-[#2f3644] bg-[#222732] text-[#cfd4de] hover:text-white'
+                      }`}
+                    >
+                      {isPlayingInfo ? (
+                        <Pause className="h-3.5 w-3.5" />
+                      ) : (
+                        <Play className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
           </section>
         )}
 

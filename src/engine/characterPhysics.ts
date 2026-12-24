@@ -3648,6 +3648,8 @@ export function solveCharacterConstraints(
   options?: {
     jointLimits?: Readonly<Record<string, SwingTwistLimit>>;
     includeDiagnostics?: boolean;
+    /** Optional deterministic timeline timestamp in seconds */
+    timestampSec?: number;
   },
 ): SolveConstraintsResult {
   const cfg: CharacterPhysicsConfig = { ...DEFAULT_CHARACTER_PHYSICS_CONFIG, ...config };
@@ -3816,9 +3818,13 @@ export function solveCharacterConstraints(
     }
   }
 
-  // Record optional solver state timestamp for future temporal damping / velocity tracking
+  // Record optional solver state timestamp deterministically when provided
   if (state) {
-    state.lastTimestampSec += 1 / 60;
+    if (options?.timestampSec !== undefined && Number.isFinite(options.timestampSec)) {
+      state.lastTimestampSec = options.timestampSec;
+    } else {
+      state.lastTimestampSec += 1 / 60;
+    }
   }
 
   const applied = collisionCorrections > 0 || jointLimitClamps > 0;
