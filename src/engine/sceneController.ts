@@ -142,6 +142,35 @@ export interface TimelineEvalOptions {
   ) => Record<string, BoneTransformData> | null;
 }
 
+export interface ExportRenderStateSnapshot {
+  width: number;
+  height: number;
+  pixelRatio: number;
+  cameraAspect: number;
+  gridMajorVisible: boolean;
+  gridMinorVisible: boolean;
+  transformHelperVisible: boolean;
+  selectionBoxVisible: boolean;
+  timelineSeconds: number;
+  shadowAutoUpdate: boolean;
+  boneOverlayVisible: Record<string, boolean>;
+  coordOverlayVisible: Record<string, boolean>;
+  physicsOverlayVisible: Record<string, boolean>;
+  ikMarkerVisible: Record<string, Array<[IKChainId, boolean]>>;
+  ikPoleVisible: Record<string, Array<[IKChainId, boolean]>>;
+  gazeMarkerVisible: Record<string, boolean>;
+  embeddedStates: Record<
+    string,
+    {
+      status: EmbeddedPlaybackStatus;
+      timeSec: number;
+      clipKey: string | null;
+      speed: number;
+      loop: boolean;
+    }
+  >;
+}
+
 interface PhysicsPassContext {
   mode: TimelineEvalMode;
   timeSec: number;
@@ -263,6 +292,7 @@ export class SceneController {
   private renderBusy = false;
   private renderDirty = false;
   private disposed = false;
+  private exporting = false;
   private lastClockMs = performance.now();
 
   private resizeObserver: ResizeObserver;
@@ -684,7 +714,7 @@ export class SceneController {
   }
 
   private handleResize(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.exporting) return;
     const width = Math.max(1, this.container.clientWidth);
     const height = Math.max(1, this.container.clientHeight);
     const maxPixelRatio = this.isSoftwareGl ? 1 : this.isCoarsePointer ? 1.5 : 2;
@@ -2596,12 +2626,341 @@ export class SceneController {
     this.frameId = window.setTimeout(poll, 5);
   }
 
+  public getRenderCanvas(): HTMLCanvasElement {
+    return this.renderer.domElement;
+  }
+
+  public isMobileViewport(): boolean {
+    return this.isCoarsePointer;
+  }
+
+  public isExporting(): boolean {
+    return this.exporting;
+  }
+
+  /**
+   * Captures the exact renderer, camera, overlay, and embedded GLB playback state
+   * so offline video export can temporarily reconfigure output dimensions and
+   * restore everything losslessly afterward.
+   */
+  public captureRenderState(): ExportRenderStateSnapshot {
+    const size = new THREE.Vector2();
+    this.renderer.getSize(size);
+    const boneOverlayVisible: Record<string, boolean> = {};
+    const coordOverlayVisible: Record<string, boolean> = {};
+    const physicsOverlayVisible: Record<string, boolean> = {};
+    const ikMarkerVisible: Record<string, Array<[IKChainId, boolean]>> = {};
+    const ikPoleVisible: Record<string, Array<[IKChainId, boolean]>> = {};
+    const gazeMarkerVisible: Record<string, boolean> = {};
+    const embeddedStates: ExportRenderStateSnapshot['embeddedStates'] = {};
+
+    this.entries.forEach((entry, id) => {
+      if (entry.boneOverlay) boneOverlayVisible[id] = entry.boneOverlay.group.visible;
+      if (entry.coordOverlay) coordOverlayVisible[id] = entry.coordOverlay.group.visible;
+      if (entry.physicsOverlay) physicsOverlayVisible[id] = entry.physicsOverlay.group.visible;
+      ikMarkerVisible[id] = Array.from(entry.ikMarkers.entries()).map(([k, m]) => [k, m.visible]);
+      ikPoleVisible[id] = Array.from(entry.ikPoleMarkers.entries()).map(([k, m]) => [k, m.visible]);
+      if (entry.gazeMarker) gazeMarkerVisible[id] = entry.gazeMarker.visible;
+      if (entry.data.kind === 'gltf') {
+        embeddedStates[id] = {
+          status: entry.embeddedStatus,
+          timeSec: entry.embeddedTimeSec,
+          clipKey: entry.activeClipKey,
+          speed: entry.embeddedSpeed,
+          loop: entry.embeddedLoop,
+        };
+      }
+    });
+
+    return {
+      width: Math.max(1, size.x),
+      height: Math.max(1, size.y),
+      pixelRatio: this.renderer.getPixelRatio(),
+      cameraAspect: this.camera.aspect,
+      gridMajorVisible: this.gridMajor.visible,
+      gridMinorVisible: this.gridMinor.visible,
+      transformHelperVisible: this.transformHelper.visible,
+      selectionBoxVisible: this.selectionBox ? this.selectionBox.visible : false,
+      timelineSeconds: this.currentTimelineSeconds,
+      shadowAutoUpdate: this.renderer.shadowMap.autoUpdate,
+      boneOverlayVisible,
+      coordOverlayVisible,
+      physicsOverlayVisible,
+      ikMarkerVisible,
+      ikPoleVisible,
+      gazeMarkerVisible,
+      embeddedStates,
+    };
+  }
+
+  /**
+   * Prepares the live Three.js renderer for deterministic offline frame rendering
+   * at the exact output pixel dimensions (pixelRatio = 1, clean editor chrome hidden).
+   * Pauses background RAF draws so nothing overwrites exported frames.
+   */
+  public prepareForExport(options: {
+    width: number;
+    height: number;
+    showGrid: boolean;
+    showSkeletons: boolean;
+  }): void {
+    this.exporting = true;
+    window.cancelAnimationFrame(this.frameId);
+    window.clearTimeout(this.frameId);
+    this.renderBusy = false;
+    this.renderDirty = false;
+
+    const w = Math.max(2, Math.round(options.width));
+    const h = Math.max(2, Math.round(options.height));
+
+    // Set exact drawing buffer resolution without modifying CSS layout box visually more than needed
+    this.renderer.setPixelRatio(1);
+    this.renderer.setSize(w, h, false);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+
+    // Hide editor-only gizmos, selection outlines, and diagnostic overlays
+    this.transformHelper.visible = false;
+    if (this.selectionBox) this.selectionBox.visible = false;
+    this.gridMajor.visible = options.showGrid;
+    this.gridMinor.visible = options.showGrid;
+
+    this.entries.forEach((entry) => {
+      if (entry.boneOverlay) {
+        entry.boneOverlay.group.visible = Boolean(options.showSkeletons && entry.data.showSkeleton && entry.data.visible);
+      }
+      if (entry.coordOverlay) entry.coordOverlay.group.visible = false;
+      if (entry.physicsOverlay) entry.physicsOverlay.group.visible = false;
+      for (const m of entry.ikMarkers.values()) m.visible = false;
+      for (const p of entry.ikPoleMarkers.values()) p.visible = false;
+      if (entry.gazeMarker) entry.gazeMarker.visible = false;
+    });
+
+    this.renderer.shadowMap.autoUpdate = true;
+  }
+
+  /**
+   * Evaluates and renders ONE exact deterministic frame synchronously to the WebGL canvas.
+   * - Procedural humanoid characters use the authoritative Phase 3 frameEvaluator on the 1/60s lattice.
+   * - Imported GLB characters with active embedded clips sample their AnimationMixer deterministically
+   *   at `exportElapsedSec * embeddedSpeed` (independent of wall-clock or RAF).
+   */
+  public renderDeterministicExportFrame(
+    transforms: Record<string, TransformData>,
+    timelineTimeSec: number,
+    bonePosesByObject: Record<string, Record<string, BoneTransformData> | null>,
+    facePosesByObject: Record<string, FacePoseData | null>,
+    morphWeightsByObject: Record<string, Record<string, number> | null>,
+    det: DeterministicEvalContext,
+    exportElapsedSec: number,
+    options?: { showSkeletons?: boolean },
+  ): void {
+    this.currentTimelineSeconds = timelineTimeSec;
+
+    this.entries.forEach((entry, id) => {
+      const next = transforms[id];
+      if (next) {
+        this.applyTransformToObject(entry.root, next);
+      }
+      entry.lastAnimatedFacePose = facePosesByObject[id] ?? null;
+      entry.lastAnimatedMorphWeights = morphWeightsByObject[id] ?? null;
+
+      // Separate pipeline for imported GLB characters with embedded animation clips
+      if (entry.mixer && entry.clips.length > 0 && entry.data.kind === 'gltf') {
+        const shouldSampleEmbedded =
+          Boolean(entry.activeAction && entry.embeddedStatus !== 'stopped') ||
+          Boolean(entry.data.playEmbeddedClip && entry.data.activeClipName);
+        if (shouldSampleEmbedded) {
+          if (!entry.activeAction) {
+            const clip = this.findEmbeddedClip(entry, entry.data.activeClipName ?? null);
+            if (clip) {
+              entry.mixer.stopAllAction();
+              const action = entry.mixer.clipAction(clip);
+              action.setLoop(THREE.LoopRepeat, Infinity);
+              action.clampWhenFinished = false;
+              action.setEffectiveTimeScale(1);
+              action.setEffectiveWeight(1);
+              action.reset().play();
+              entry.activeAction = action;
+              entry.activeClipKey = this.getClipDisplayName(clip);
+              entry.embeddedDurationSec = Number.isFinite(clip.duration) ? Math.max(0, clip.duration) : 0;
+            }
+          }
+          const dur = entry.embeddedDurationSec;
+          const rawT = Math.max(0, exportElapsedSec) * entry.embeddedSpeed;
+          const sampleT =
+            dur > 0
+              ? entry.embeddedLoop
+                ? rawT % dur
+                : Math.min(dur, rawT)
+              : rawT;
+          entry.mixer.setTime(sampleT);
+          entry.root.updateMatrixWorld(true);
+          if (options?.showSkeletons && entry.boneOverlay?.group.visible) {
+            entry.boneOverlay.update();
+          }
+          this.applyEntryFaceAndMorphs(
+            entry,
+            entry.lastAnimatedFacePose,
+            entry.lastAnimatedMorphWeights,
+          );
+          return;
+        }
+      }
+
+      if (
+        entry.rig &&
+        entry.rig.info.kind === 'humanoid_procedural' &&
+        entry.physicsProfile &&
+        entry.physicsState
+      ) {
+        if (entry.data.secondaryMotionConfig?.enabled && !entry.secondaryProfile) {
+          entry.secondaryProfile = getSecondaryMotionProfile(entry.root, entry.rig);
+        }
+        if (entry.data.secondaryMotionConfig?.enabled && !entry.secondaryState) {
+          entry.secondaryState = createSecondaryMotionState();
+        }
+        const preEval = next
+          ? {
+              transform: next,
+              bonePoses: bonePosesByObject[id] ?? null,
+              facePose: entry.lastAnimatedFacePose,
+              morphWeights: entry.lastAnimatedMorphWeights,
+            }
+          : undefined;
+        const detResult = evaluateProceduralCharacterPose(
+          entry.root,
+          entry.rig,
+          entry.data,
+          det.tracks[id],
+          entry.physicsProfile,
+          entry.physicsState,
+          entry.secondaryProfile,
+          entry.secondaryState,
+          entry.evalCache,
+          {
+            frame: det.frame,
+            fps: det.fps,
+            durationFrames: det.durationFrames,
+            loop: det.loop,
+            objectIndex: det.objectIndices[id] ?? 0,
+            allClips: det.allClips,
+            blendPreview: det.blendPreview,
+            isSelected: det.selectedObjectId === id,
+            isDirectManipulation: false,
+            preEvaluatedFrame: preEval,
+            applyFaceAndMorphs: false,
+            onPoseSource: (src) => {
+              entry.lastPoseSource = src;
+            },
+          },
+        );
+        this.applyEntryFaceAndMorphs(
+          entry,
+          detResult.evaluated.facePose,
+          detResult.evaluated.morphWeights,
+        );
+        if (options?.showSkeletons && entry.boneOverlay?.group.visible) {
+          entry.boneOverlay.update();
+        }
+      } else {
+        this.applyEntryFaceAndMorphs(
+          entry,
+          entry.lastAnimatedFacePose,
+          entry.lastAnimatedMorphWeights,
+        );
+        entry.root.updateMatrixWorld(true);
+        if (options?.showSkeletons && entry.boneOverlay?.group.visible) {
+          entry.boneOverlay.update();
+        }
+      }
+    });
+
+    this.scene.updateMatrixWorld(true);
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  /**
+   * Losslessly restores viewport renderer dimensions, pixelRatio, camera projection,
+   * editor overlays, selection outline, gizmos, and embedded GLB clip playback states.
+   */
+  public restoreAfterExport(snapshot: ExportRenderStateSnapshot): void {
+    this.exporting = false;
+    this.renderer.setPixelRatio(snapshot.pixelRatio);
+    this.renderer.setSize(snapshot.width, snapshot.height, true);
+    this.camera.aspect = snapshot.cameraAspect;
+    this.camera.updateProjectionMatrix();
+
+    this.gridMajor.visible = snapshot.gridMajorVisible;
+    this.gridMinor.visible = snapshot.gridMinorVisible;
+    this.transformHelper.visible = snapshot.transformHelperVisible;
+    if (this.selectionBox) {
+      this.selectionBox.visible = snapshot.selectionBoxVisible;
+    }
+    this.renderer.shadowMap.autoUpdate = snapshot.shadowAutoUpdate;
+    this.currentTimelineSeconds = snapshot.timelineSeconds;
+
+    this.entries.forEach((entry, id) => {
+      if (entry.boneOverlay && id in snapshot.boneOverlayVisible) {
+        entry.boneOverlay.group.visible = snapshot.boneOverlayVisible[id];
+        entry.boneOverlay.update();
+      }
+      if (entry.coordOverlay && id in snapshot.coordOverlayVisible) {
+        entry.coordOverlay.group.visible = snapshot.coordOverlayVisible[id];
+        if (entry.coordOverlay.group.visible) entry.coordOverlay.update();
+      }
+      if (entry.physicsOverlay && id in snapshot.physicsOverlayVisible) {
+        entry.physicsOverlay.group.visible = snapshot.physicsOverlayVisible[id];
+      }
+      const ikVis = snapshot.ikMarkerVisible[id];
+      if (ikVis) {
+        for (const [k, v] of ikVis) {
+          const m = entry.ikMarkers.get(k);
+          if (m) m.visible = v;
+        }
+      }
+      const poleVis = snapshot.ikPoleVisible[id];
+      if (poleVis) {
+        for (const [k, v] of poleVis) {
+          const m = entry.ikPoleMarkers.get(k);
+          if (m) m.visible = v;
+        }
+      }
+      if (entry.gazeMarker && id in snapshot.gazeMarkerVisible) {
+        entry.gazeMarker.visible = snapshot.gazeMarkerVisible[id];
+      }
+      const emb = snapshot.embeddedStates[id];
+      if (emb && entry.mixer) {
+        if (!emb.clipKey && entry.activeAction) {
+          entry.activeAction.stop();
+          entry.mixer.stopAllAction();
+          entry.activeAction = null;
+          entry.activeClipKey = null;
+        }
+        entry.embeddedStatus = emb.status;
+        entry.embeddedTimeSec = emb.timeSec;
+        entry.embeddedSpeed = emb.speed;
+        entry.embeddedLoop = emb.loop;
+        if (entry.activeAction) {
+          entry.mixer.setTime(emb.timeSec);
+        }
+        entry.root.updateMatrixWorld(true);
+        entry.boneOverlay?.update();
+        entry.coordOverlay?.update();
+      }
+    });
+
+    this.updateSelectionHelper();
+    this.lastClockMs = performance.now();
+    this.requestRender();
+  }
+
   /**
    * Coalesced on-demand renderer. Draws only when state changes, camera orbits,
    * gizmo moves, or timeline playback advances.
    */
   public requestRender(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.exporting) return;
     if (this.renderBusy) {
       this.renderDirty = true;
       return;

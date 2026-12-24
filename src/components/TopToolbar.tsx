@@ -2,9 +2,12 @@ import { useRef, useState } from 'react';
 import {
   Download,
   FilePlus2,
+  Film,
   FolderOpen,
   Menu,
+  Redo2,
   Save,
+  Undo2,
   Upload,
   X,
   PanelLeft,
@@ -24,12 +27,19 @@ interface TopToolbarProps {
   onSaveProject: () => void;
   onOpenLoadModal: () => void;
   onExportJSON: () => void;
+  onOpenVideoExport?: () => void;
   onImportModelFile: (file: File) => void;
   onImportProjectJSON: (file: File) => void;
   leftPanelOpen: boolean;
   rightPanelOpen: boolean;
   onToggleLeftPanel: () => void;
   onToggleRightPanel: () => void;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  undoLabel?: string | null;
+  redoLabel?: string | null;
+  onUndo?: () => void;
+  onRedo?: () => void;
 }
 
 export function TopToolbar({
@@ -43,12 +53,19 @@ export function TopToolbar({
   onSaveProject,
   onOpenLoadModal,
   onExportJSON,
+  onOpenVideoExport,
   onImportModelFile,
   onImportProjectJSON,
   leftPanelOpen,
   rightPanelOpen,
   onToggleLeftPanel,
   onToggleRightPanel,
+  canUndo = false,
+  canRedo = false,
+  undoLabel = null,
+  redoLabel = null,
+  onUndo,
+  onRedo,
 }: TopToolbarProps) {
   const modelInputRef = useRef<HTMLInputElement>(null);
   const jsonInputRef = useRef<HTMLInputElement>(null);
@@ -174,6 +191,18 @@ export function TopToolbar({
           <span>Export JSON</span>
         </button>
 
+        {onOpenVideoExport && (
+          <button
+            type="button"
+            onClick={onOpenVideoExport}
+            title="Export Animation as Video (MP4 / WebM)"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded px-2.5 text-xs font-medium text-[#cfd4de] transition-colors hover:bg-[#252a35] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400"
+          >
+            <Film className="h-3.5 w-3.5 text-amber-400" />
+            <span>Export Video</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => modelInputRef.current?.click()}
@@ -185,8 +214,33 @@ export function TopToolbar({
         </button>
       </div>
 
-      {/* Zone 3: Save Primary Action + Panel Toggles / Mobile Menu */}
+      {/* Zone 3: Undo/Redo + Save Primary Action + Panel Toggles / Mobile Menu */}
       <div className="flex shrink-0 items-center gap-1.5">
+        {onUndo && onRedo && (
+          <div className="flex shrink-0 items-center gap-0.5 border-r border-[#2f3542] pr-1.5">
+            <button
+              type="button"
+              onClick={onUndo}
+              disabled={!canUndo}
+              title={canUndo ? `Undo: ${undoLabel ?? 'Last change'} (Ctrl+Z)` : 'Nothing to undo (Ctrl+Z)'}
+              aria-label={canUndo ? `Undo ${undoLabel ?? 'last change'}` : 'Undo unavailable'}
+              className="inline-flex h-9 w-9 items-center justify-center rounded text-[#cfd4de] transition-colors hover:bg-[#252a35] hover:text-white disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-[#cfd4de] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400 sm:h-8 sm:w-8"
+            >
+              <Undo2 className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onRedo}
+              disabled={!canRedo}
+              title={canRedo ? `Redo: ${redoLabel ?? 'Last undone change'} (Ctrl+Shift+Z)` : 'Nothing to redo (Ctrl+Shift+Z)'}
+              aria-label={canRedo ? `Redo ${redoLabel ?? 'last undone change'}` : 'Redo unavailable'}
+              className="inline-flex h-9 w-9 items-center justify-center rounded text-[#cfd4de] transition-colors hover:bg-[#252a35] hover:text-white disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-[#cfd4de] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400 sm:h-8 sm:w-8"
+            >
+              <Redo2 className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
+            </button>
+          </div>
+        )}
+
         <button
           type="button"
           onClick={onSaveProject}
@@ -290,6 +344,19 @@ export function TopToolbar({
               <FolderOpen className="h-4 w-4" />
               <span>Load Saved Project</span>
             </button>
+            {onOpenVideoExport && (
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenVideoExport();
+                  setMobileMenuOpen(false);
+                }}
+                className="flex h-10 w-full items-center gap-2.5 rounded px-2.5 text-left text-sm font-medium text-[#e8eaee] hover:bg-[#252a35]"
+              >
+                <Film className="h-4 w-4 text-amber-400" />
+                <span>Export Video (MP4 / WebM)</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {

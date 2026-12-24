@@ -2,6 +2,7 @@ import { useRef } from 'react';
 import {
   Box,
   Circle,
+  Copy,
   Cylinder,
   Eye,
   EyeOff,
@@ -17,6 +18,7 @@ interface SceneHierarchyProps {
   selectedId: string | null;
   onSelect: (id: string | null) => void;
   onToggleVisibility: (id: string) => void;
+  onDuplicate?: (id: string) => void;
   onDelete: (id: string) => void;
   onAddHumanoid: () => void;
   onAddPrimitive: (kind: PrimitiveKind) => void;
@@ -44,6 +46,7 @@ export function SceneHierarchy({
   selectedId,
   onSelect,
   onToggleVisibility,
+  onDuplicate,
   onDelete,
   onAddHumanoid,
   onAddPrimitive,
@@ -172,6 +175,21 @@ export function SceneHierarchy({
                         <EyeOff className="h-4 w-4 md:h-3.5 md:w-3.5" />
                       )}
                     </button>
+
+                    {onDuplicate && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDuplicate(obj.id);
+                        }}
+                        title={`Duplicate ${obj.name}`}
+                        aria-label={`Duplicate ${obj.name}`}
+                        className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded text-[#8c95a6] hover:bg-[#2e3443] hover:text-white md:h-7 md:w-7"
+                      >
+                        <Copy className="h-3.5 w-3.5 md:h-3 md:w-3" />
+                      </button>
+                    )}
 
                     <button
                       type="button"

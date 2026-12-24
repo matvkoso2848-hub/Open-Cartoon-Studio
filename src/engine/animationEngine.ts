@@ -804,6 +804,47 @@ export function updateKeyframeInterpolation(
   };
 }
 
+/**
+ * Moves a keyframe from `fromFrame` to `toFrame` on an object's track.
+ * Replaces any pre-existing keyframe at `toFrame`, keeps keyframes sorted, and invalidates caches.
+ */
+export function moveKeyframe(
+  tracks: Record<string, AnimationTrack>,
+  objectId: string,
+  fromFrame: number,
+  toFrame: number,
+  maxFrame?: number,
+): Record<string, AnimationTrack> {
+  const existing = tracks[objectId];
+  if (!existing) return tracks;
+
+  const src = Math.round(fromFrame);
+  const dstRaw = Math.round(toFrame);
+  const dst =
+    typeof maxFrame === 'number'
+      ? Math.max(0, Math.min(Math.round(maxFrame), dstRaw))
+      : Math.max(0, dstRaw);
+  if (src === dst) return tracks;
+
+  const moving = existing.keyframes.find((k) => k.frame === src);
+  if (!moving) return tracks;
+
+  const remaining = existing.keyframes.filter((k) => k.frame !== src && k.frame !== dst);
+  remaining.push({ ...moving, frame: dst });
+  remaining.sort((a, b) => a.frame - b.frame);
+
+  const nextTrack: AnimationTrack = {
+    ...existing,
+    keyframes: remaining,
+  };
+  invalidateTrackCache(existing);
+  invalidateTrackCache(nextTrack);
+  return {
+    ...tracks,
+    [objectId]: nextTrack,
+  };
+}
+
 export function countTotalKeyframes(tracks: Record<string, AnimationTrack>): number {
   let total = 0;
   for (const key of Object.keys(tracks)) {

@@ -35,6 +35,7 @@ interface TimelinePanelProps {
   onUpdateTimeline: (patch: Partial<TimelineConfig>) => void;
   onAddKeyframe: () => void;
   onRemoveKeyframe: () => void;
+  onMoveKeyframe?: (objectId: string, fromFrame: number, toFrame: number) => void;
   hasKeyAtCurrentFrame: boolean;
   activeInterpolation: InterpolationMode;
   onChangeInterpolation: (mode: InterpolationMode) => void;
@@ -58,6 +59,7 @@ export function TimelinePanel({
   onUpdateTimeline,
   onAddKeyframe,
   onRemoveKeyframe,
+  onMoveKeyframe,
   hasKeyAtCurrentFrame,
   activeInterpolation,
   onChangeInterpolation,
@@ -68,6 +70,12 @@ export function TimelinePanel({
   const allClips = useMemo(() => getAllClips(customClips), [customClips]);
   const scrubberRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
+  const dragKeyframeRef = useRef<{
+    objectId: string;
+    fromFrame: number;
+    startX: number;
+    moved: boolean;
+  } | null>(null);
 
   const duration = Math.max(1, timeline.duration);
   const roundedFrame = Math.round(currentFrame);
@@ -473,16 +481,54 @@ export function TimelinePanel({
                               <button
                                 key={kf.frame}
                                 type="button"
-                                title={`${obj.name} · Frame ${kf.frame} (${kf.interpolation})${hasBones ? ` · ${boneCount} bone${boneCount === 1 ? '' : 's'}` : ''}${hasFace ? ' · face' : ''}${kf.expressionName ? ` (${kf.expressionName})` : ''}`}
+                                title={`${obj.name} · Frame ${kf.frame} (${kf.interpolation})${hasBones ? ` · ${boneCount} bone${boneCount === 1 ? '' : 's'}` : ''}${hasFace ? ' · face' : ''}${kf.expressionName ? ` (${kf.expressionName})` : ''}${onMoveKeyframe ? ' · Drag to move' : ''}`}
                                 aria-label={`Jump to keyframe at frame ${kf.frame}`}
-                                onPointerDown={(e) => e.stopPropagation()}
-                                onClick={(e) => {
+                                onPointerDown={(e) => {
                                   e.stopPropagation();
+                                  if (!onMoveKeyframe) return;
+                                  e.currentTarget.setPointerCapture(e.pointerId);
+                                  dragKeyframeRef.current = {
+                                    objectId: obj.id,
+                                    fromFrame: kf.frame,
+                                    startX: e.clientX,
+                                    moved: false,
+                                  };
+                                }}
+                                onPointerMove={(e) => {
+                                  const d = dragKeyframeRef.current;
+                                  if (!d || d.objectId !== obj.id || d.fromFrame !== kf.frame) return;
+                                  if (Math.abs(e.clientX - d.startX) > 4) {
+                                    d.moved = true;
+                                  }
+                                }}
+                                onPointerUp={(e) => {
+                                  e.stopPropagation();
+                                  const d = dragKeyframeRef.current;
+                                  dragKeyframeRef.current = null;
+                                  if (d && d.moved && onMoveKeyframe) {
+                                    const el = scrubberRef.current;
+                                    if (el) {
+                                      const rect = el.getBoundingClientRect();
+                                      if (rect.width > 0) {
+                                        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                                        const targetFrame = Math.round(ratio * duration);
+                                        if (targetFrame !== d.fromFrame) {
+                                          onMoveKeyframe(d.objectId, d.fromFrame, targetFrame);
+                                          onSelectObject(obj.id);
+                                          onSeekFrame(targetFrame);
+                                          return;
+                                        }
+                                      }
+                                    }
+                                  }
                                   onSelectObject(obj.id);
                                   onSeekFrame(kf.frame);
                                 }}
+                                onPointerCancel={() => {
+                                  dragKeyframeRef.current = null;
+                                }}
                                 style={{ left: `${pct}%` }}
-                                className="group absolute top-1/2 z-10 flex h-8 w-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center"
+                                className="group absolute top-1/2 z-10 flex h-8 w-8 -translate-x-1/2 -translate-y-1/2 cursor-grab items-center justify-center active:cursor-grabbing"
                               >
                                 <span
                                   className={`h-3 w-3 rotate-45 border transition-transform group-hover:scale-125 ${
