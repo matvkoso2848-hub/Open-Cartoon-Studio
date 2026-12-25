@@ -448,16 +448,43 @@ export function evaluateClipAtLocalFrame(
 }
 
 /**
+ * Determines whether a clip layer owns `frame` using half-open interval semantics
+ * `[startFrame, endFrame)`, plus explicit inclusion of the final visible timeline frame
+ * when a layer ends right at `timelineDuration`.
+ */
+export function isLayerCoveringFrame(
+  layer: AnimationClipInstance,
+  frame: number,
+  timelineDuration?: number,
+): boolean {
+  if (layer.muted || layer.weight <= 0) return false;
+  const start = layer.startFrame;
+  const end = start + Math.max(1, layer.durationFrames);
+  if (frame >= start && frame < end) return true;
+  if (
+    timelineDuration !== undefined &&
+    Number.isFinite(timelineDuration) &&
+    end === timelineDuration &&
+    Math.abs(frame - timelineDuration) < 1e-6
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Computes the smooth fade weight (0..1) of a clip instance at a given timeline frame.
+ * Uses half-open `[startFrame, endFrame)` ownership, with explicit handling for the
+ * final visible timeline frame when `timelineDuration` is provided.
  */
 export function computeLayerWeightAtFrame(
   layer: AnimationClipInstance,
   frame: number,
+  timelineDuration?: number,
 ): number {
-  if (layer.muted || layer.weight <= 0) return 0;
+  if (!isLayerCoveringFrame(layer, frame, timelineDuration)) return 0;
   const start = layer.startFrame;
-  const end = layer.startFrame + Math.max(1, layer.durationFrames);
-  if (frame < start || frame > end) return 0;
+  const end = start + Math.max(1, layer.durationFrames);
 
   let env = 1;
   if (layer.blendInFrames > 0 && frame < start + layer.blendInFrames) {
@@ -511,24 +538,26 @@ export function blendTwoEvaluatedPoses(
 }
 
 /**
- * Evaluates a list of clip layers at a given timeline frame, smoothly crossfading
- * overlapping layers using normalized weights and shortest-path quaternion blending.
- * Returns null if no active unmuted layer covers `frame`.
+ * Evaluates a list of clip layers at a given timeline frame using half-open `[startFrame, endFrame)`
+ * ownership (plus the final visible timeline frame when `timelineDuration` is supplied).
+ *
+ * - A single active clip NEVER fades toward the rest pose because of fade-in/fade-out settings.
+ * - Overlapping active clips crossfade smoothly with normalized quaternion slerp blending.
+ * - Never produces a zero-weight rest-pose flash when at least one valid active layer covers `frame`.
+ * Returns null only if no active unmuted layer covers `frame`.
  */
 export function evaluateClipLayersAtFrame(
   layers: AnimationClipInstance[] | undefined,
   clips: AnimationClipAsset[],
   frame: number,
+  timelineDuration?: number,
 ): EvaluatedClipPose | null {
   if (!layers || layers.length === 0) return null;
 
-  let accumPose: EvaluatedClipPose | null = null;
-  let accumWeight = 0;
-
+  const active: Array<{ layer: AnimationClipInstance; clip: AnimationClipAsset; weight: number }> = [];
   for (let i = 0; i < layers.length; i++) {
     const layer = layers[i];
-    const w = computeLayerWeightAtFrame(layer, frame);
-    if (w <= 1e-4) continue;
+    if (!isLayerCoveringFrame(layer, frame, timelineDuration)) continue;
     let clip: AnimationClipAsset | undefined;
     for (let c = 0; c < clips.length; c++) {
       if (clips[c].id === layer.clipId) {
@@ -537,9 +566,35 @@ export function evaluateClipLayersAtFrame(
       }
     }
     if (!clip) continue;
+    active.push({
+      layer,
+      clip,
+      weight: computeLayerWeightAtFrame(layer, frame, timelineDuration),
+    });
+  }
+
+  if (active.length === 0) return null;
+
+  const evalLayerPose = (layer: AnimationClipInstance, clip: AnimationClipAsset): EvaluatedClipPose => {
     const speed = Number.isFinite(layer.speed) ? Math.max(0.1, layer.speed) : 1;
     const localFrame = (frame - layer.startFrame) * speed;
-    const pose = evaluateClipAtLocalFrame(clip, localFrame, layer.loop);
+    return evaluateClipAtLocalFrame(clip, localFrame, layer.loop);
+  };
+
+  // Single active layer: always evaluate at full pose (never fade toward rest pose!)
+  if (active.length === 1) {
+    return evalLayerPose(active[0].layer, active[0].clip);
+  }
+
+  // Multiple overlapping layers: crossfade smoothly by envelope weight
+  let accumPose: EvaluatedClipPose | null = null;
+  let accumWeight = 0;
+
+  for (let i = 0; i < active.length; i++) {
+    const entry = active[i];
+    const w = entry.weight;
+    if (w <= 1e-4) continue;
+    const pose = evalLayerPose(entry.layer, entry.clip);
 
     if (!accumPose) {
       accumPose = pose;
@@ -550,6 +605,18 @@ export function evaluateClipLayersAtFrame(
       accumPose = blendTwoEvaluatedPoses(accumPose, pose, w / total);
       accumWeight = total;
     }
+  }
+
+  // Safety guarantee: if all overlapping layers hit envelope 0 simultaneously at a seam,
+  // hold the highest-priority active layer instead of flashing to rest pose.
+  if (!accumPose) {
+    let fallback = active[0];
+    for (let i = 1; i < active.length; i++) {
+      if (active[i].layer.weight >= fallback.layer.weight) {
+        fallback = active[i];
+      }
+    }
+    return evalLayerPose(fallback.layer, fallback.clip);
   }
 
   return accumPose;
@@ -587,7 +654,7 @@ export function bakeLayersToKeyframes(
   const out: Keyframe[] = [];
 
   for (let f = s; f <= e; f += step) {
-    const evaluated = evaluateClipLayersAtFrame(layers, clips, f);
+    const evaluated = evaluateClipLayersAtFrame(layers, clips, f, e);
     if (!evaluated) continue;
     const nextTransform = cloneTransform(baseTransform);
     nextTransform.position.x = roundNum(nextTransform.position.x + evaluated.rootOffsetPos.x, 3);
@@ -608,7 +675,7 @@ export function bakeLayersToKeyframes(
 
   // Always include exact end frame if not aligned to step
   if (out.length === 0 || out[out.length - 1].frame !== e) {
-    const evaluated = evaluateClipLayersAtFrame(layers, clips, e);
+    const evaluated = evaluateClipLayersAtFrame(layers, clips, e, e);
     if (evaluated) {
       const nextTransform = cloneTransform(baseTransform);
       nextTransform.position.x = roundNum(nextTransform.position.x + evaluated.rootOffsetPos.x, 3);

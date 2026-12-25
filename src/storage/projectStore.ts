@@ -826,6 +826,7 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
           objectId: trackKey,
           channel,
           keyframes,
+          ...(t.muted === true ? { muted: true } : {}),
         };
       }
     }

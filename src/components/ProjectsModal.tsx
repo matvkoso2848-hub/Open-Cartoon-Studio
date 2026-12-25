@@ -9,6 +9,7 @@ interface ProjectsModalProps {
   protectedAssetIds?: Iterable<string>;
   onClose: () => void;
   onLoadProject: (projectId: string, projectName?: string) => void;
+  onLoadSampleProject?: () => void;
   onImportProjectJSON: (file: File) => void;
   onExportPortableProject?: (projectId?: string, projectName?: string) => Promise<void> | void;
   onImportPortableProject?: (file: File) => void;
@@ -22,6 +23,7 @@ export function ProjectsModal({
   protectedAssetIds,
   onClose,
   onLoadProject,
+  onLoadSampleProject,
   onImportProjectJSON,
   onExportPortableProject,
   onImportPortableProject,
@@ -327,16 +329,31 @@ export function ProjectsModal({
               )}
             </div>
           )}
-          <div className="flex items-center justify-between gap-2">
-            <button
-              type="button"
-              disabled={isPortableBusy}
-              onClick={() => jsonInputRef.current?.click()}
-              className="inline-flex h-8 items-center gap-1.5 rounded border border-[#353c4a] px-3 text-xs font-medium text-[#d8dce4] hover:bg-[#242934] disabled:opacity-60"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              <span>Import JSON File</span>
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={isPortableBusy}
+                onClick={() => jsonInputRef.current?.click()}
+                className="inline-flex h-8 items-center gap-1.5 rounded border border-[#353c4a] px-3 text-xs font-medium text-[#d8dce4] hover:bg-[#242934] disabled:opacity-60"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <span>Import JSON File</span>
+              </button>
+              {onLoadSampleProject && (
+                <button
+                  type="button"
+                  disabled={isPortableBusy}
+                  onClick={() => {
+                    onLoadSampleProject();
+                    onClose();
+                  }}
+                  className="inline-flex h-8 items-center rounded border border-sky-500/40 bg-sky-500/10 px-3 text-xs font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-60"
+                >
+                  Sample Project
+                </button>
+              )}
+            </div>
             <button
               type="button"
               onClick={onClose}

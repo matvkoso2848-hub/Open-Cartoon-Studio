@@ -10,6 +10,7 @@ import {
   Repeat,
   SkipBack,
   Trash2,
+  VolumeX,
 } from 'lucide-react';
 import {
   AnimationClipAsset,
@@ -19,6 +20,7 @@ import {
   TimelineConfig,
 } from '../types/studio';
 import { getAllClips } from '../engine/animationLibrary';
+import { isLayerCoveringFrame } from '../engine/clipBlender';
 
 interface TimelinePanelProps {
   objects: SceneObjectData[];
@@ -346,11 +348,23 @@ export function TimelinePanel({
                     }`}
                   >
                     <span className="truncate">{obj.name}</span>
-                    {kfCount > 0 && (
-                      <span className="font-mono-num shrink-0 text-[10px] text-[#8d96a8]">
-                        {kfCount}
-                      </span>
-                    )}
+                    <span className="flex shrink-0 items-center gap-1">
+                      {objTrack?.muted && kfCount > 0 && (
+                        <VolumeX
+                          className="h-3 w-3 text-amber-400/80"
+                          aria-label="Manual track muted"
+                        />
+                      )}
+                      {kfCount > 0 && (
+                        <span
+                          className={`font-mono-num text-[10px] ${
+                            objTrack?.muted ? 'text-[#6c7587] line-through' : 'text-[#8d96a8]'
+                          }`}
+                        >
+                          {kfCount}
+                        </span>
+                      )}
+                    </span>
                   </button>
                   {hasFaceSub && (
                     <>
@@ -418,6 +432,34 @@ export function TimelinePanel({
                     isSelected &&
                     (Boolean(obj.phonemeTrack?.length) ||
                       Boolean(track?.keyframes.some((k) => k.eyePose || k.mouthPose || k.facePose)));
+                  const activeLayers = (obj.clipLayers ?? []).filter((l) => !l.muted && l.weight > 0);
+                  // Assign compact vertical rows so overlapping clips never hide one another
+                  const laneEndByRow: number[] = [];
+                  const layerRowMap = new Map<string, number>();
+                  const sortedLayers = [...activeLayers].sort((a, b) => a.startFrame - b.startFrame);
+                  for (const l of sortedLayers) {
+                    const end = l.startFrame + Math.max(1, l.durationFrames);
+                    let row = laneEndByRow.findIndex((rEnd) => rEnd <= l.startFrame);
+                    if (row === -1) {
+                      row = laneEndByRow.length;
+                      laneEndByRow.push(end);
+                    } else {
+                      laneEndByRow[row] = end;
+                    }
+                    layerRowMap.set(l.id, row);
+                  }
+                  const hasOverlaps = laneEndByRow.length > 1;
+                  const overlapRegions: Array<{ start: number; end: number }> = [];
+                  for (let i = 0; i < sortedLayers.length; i++) {
+                    const aStart = sortedLayers[i].startFrame;
+                    const aEnd = aStart + Math.max(1, sortedLayers[i].durationFrames);
+                    for (let j = i + 1; j < sortedLayers.length; j++) {
+                      const bStart = sortedLayers[j].startFrame;
+                      const bEnd = bStart + Math.max(1, sortedLayers[j].durationFrames);
+                      if (bStart >= aEnd) break;
+                      overlapRegions.push({ start: Math.max(aStart, bStart), end: Math.min(aEnd, bEnd) });
+                    }
+                  }
                   return (
                     <div key={obj.id}>
                       <div
@@ -425,18 +467,41 @@ export function TimelinePanel({
                           isSelected ? 'bg-amber-500/[0.06]' : ''
                         }`}
                       >
+                        {/* Overlap highlight bands for intentional crossfade zones */}
+                        {overlapRegions.map((ov, idx) => {
+                          const leftPct = Math.max(0, Math.min(100, (ov.start / duration) * 100));
+                          const rightPct = Math.max(leftPct, Math.min(100, (ov.end / duration) * 100));
+                          const widthPct = rightPct - leftPct;
+                          if (widthPct <= 0.15) return null;
+                          return (
+                            <div
+                              key={`ov_${idx}`}
+                              title={`Crossfade overlap (${ov.start}f–${ov.end}f)`}
+                              style={{
+                                left: `${leftPct}%`,
+                                width: `${widthPct}%`,
+                                background:
+                                  'repeating-linear-gradient(45deg, rgba(245,158,11,0.22) 0px, rgba(245,158,11,0.22) 3px, rgba(14,165,233,0.16) 3px, rgba(14,165,233,0.16) 6px)',
+                              }}
+                              className="pointer-events-none absolute inset-y-0 border-x border-amber-400/50"
+                            />
+                          );
+                        })}
                         {/* Blended Clip Layer Bars */}
-                        {obj.clipLayers?.map((layer) => {
-                          if (layer.muted) return null;
+                        {activeLayers.map((layer) => {
                           const leftPct = Math.max(0, Math.min(100, (layer.startFrame / duration) * 100));
+                          const endFrame = layer.startFrame + Math.max(1, layer.durationFrames);
                           const rightPct = Math.max(
                             leftPct,
-                            Math.min(100, ((layer.startFrame + layer.durationFrames) / duration) * 100),
+                            Math.min(100, (endFrame / duration) * 100),
                           );
                           const widthPct = rightPct - leftPct;
                           if (widthPct <= 0.2) return null;
                           const clipName =
                             allClips.find((c) => c.id === layer.clipId)?.name ?? 'Clip';
+                          const row = layerRowMap.get(layer.id) ?? 0;
+                          const isStacked = hasOverlaps;
+                          const isAltRow = row % 2 === 1;
                           const fadeInPct = Math.min(
                             50,
                             (layer.blendInFrames / Math.max(1, layer.durationFrames)) * 100,
@@ -445,18 +510,35 @@ export function TimelinePanel({
                             50,
                             (layer.blendOutFrames / Math.max(1, layer.durationFrames)) * 100,
                           );
+                          const isOverlappingThis = overlapRegions.some(
+                            (ov) => ov.start < endFrame && ov.end > layer.startFrame,
+                          );
+                          const baseRgb = isAltRow ? '168,85,247' : '14,165,233';
                           return (
                             <div
                               key={layer.id}
-                              title={`${clipName} (${layer.startFrame}f–${layer.startFrame + layer.durationFrames}f)`}
+                              title={`${clipName} (${layer.startFrame}f–${endFrame}f, ${layer.loop ? 'Loop' : 'Once'})${isOverlappingThis ? ' · Overlapping blend' : ''}`}
                               style={{
                                 left: `${leftPct}%`,
                                 width: `${widthPct}%`,
-                                background: `linear-gradient(90deg, rgba(14,165,233,0.06) 0%, rgba(14,165,233,0.22) ${fadeInPct}%, rgba(14,165,233,0.22) ${100 - fadeOutPct}%, rgba(14,165,233,0.06) 100%)`,
+                                background:
+                                  fadeInPct > 0 || fadeOutPct > 0
+                                    ? `linear-gradient(90deg, rgba(${baseRgb},0.08) 0%, rgba(${baseRgb},0.26) ${fadeInPct}%, rgba(${baseRgb},0.26) ${100 - fadeOutPct}%, rgba(${baseRgb},0.08) 100%)`
+                                    : `rgba(${baseRgb},0.22)`,
                               }}
-                              className="pointer-events-none absolute inset-y-1 flex items-center overflow-hidden rounded border border-sky-400/40 px-1.5"
+                              className={`pointer-events-none absolute flex items-center overflow-hidden rounded border px-1 ${
+                                isStacked
+                                  ? isAltRow
+                                    ? 'bottom-0.5 h-[13px] border-purple-400/60'
+                                    : 'top-0.5 h-[13px] border-sky-400/60'
+                                  : 'inset-y-1 border-sky-400/45'
+                              }`}
                             >
-                              <span className="truncate text-[9px] font-medium text-sky-200/90">
+                              <span
+                                className={`truncate font-medium ${
+                                  isStacked ? 'text-[8px] leading-none' : 'text-[9px]'
+                                } ${isAltRow ? 'text-purple-100/95' : 'text-sky-200/95'}`}
+                              >
                                 {clipName}
                               </span>
                             </div>
@@ -467,6 +549,7 @@ export function TimelinePanel({
                           .map((kf) => {
                             const pct = Math.max(0, Math.min(100, (kf.frame / duration) * 100));
                             const isAtPlayhead = kf.frame === roundedFrame && isSelected;
+                            const isTrackMuted = Boolean(track.muted);
                             const hasBones = Boolean(
                               (kf.bonePoses && Object.keys(kf.bonePoses).length > 0) ||
                                 (kf.rigPose && Object.keys(kf.rigPose).length > 0),
@@ -477,11 +560,19 @@ export function TimelinePanel({
                               : kf.rigPose
                                 ? Object.keys(kf.rigPose).length
                                 : 0;
+                            const kfBoneNames = kf.bonePoses ? Object.keys(kf.bonePoses) : [];
+                            const overriddenByKf =
+                              !isTrackMuted &&
+                              hasBones &&
+                              activeLayers.some((l) => isLayerCoveringFrame(l, kf.frame, duration));
+                            const overrideLabel = overriddenByKf
+                              ? ` · Overrides clip (${kfBoneNames.slice(0, 3).join(', ')}${kfBoneNames.length > 3 ? '…' : ''})`
+                              : '';
                             return (
                               <button
                                 key={kf.frame}
                                 type="button"
-                                title={`${obj.name} · Frame ${kf.frame} (${kf.interpolation})${hasBones ? ` · ${boneCount} bone${boneCount === 1 ? '' : 's'}` : ''}${hasFace ? ' · face' : ''}${kf.expressionName ? ` (${kf.expressionName})` : ''}${onMoveKeyframe ? ' · Drag to move' : ''}`}
+                                title={`${obj.name} · Frame ${kf.frame} (${kf.interpolation})${isTrackMuted ? ' · Muted' : ''}${hasBones ? ` · ${boneCount} bone${boneCount === 1 ? '' : 's'}` : ''}${overrideLabel}${hasFace ? ' · face' : ''}${kf.expressionName ? ` (${kf.expressionName})` : ''}${onMoveKeyframe ? ' · Drag to move' : ''}`}
                                 aria-label={`Jump to keyframe at frame ${kf.frame}`}
                                 onPointerDown={(e) => {
                                   e.stopPropagation();
@@ -532,13 +623,17 @@ export function TimelinePanel({
                               >
                                 <span
                                   className={`h-3 w-3 rotate-45 border transition-transform group-hover:scale-125 ${
-                                    isAtPlayhead
-                                      ? 'border-white bg-amber-300'
-                                      : isSelected
-                                        ? hasBones
-                                          ? 'border-sky-200 bg-sky-400'
-                                          : 'border-amber-200 bg-amber-500'
-                                        : 'border-[#5a6375] bg-[#8f99ad]'
+                                    isTrackMuted
+                                      ? 'border-[#4a5263] bg-[#363d4b] opacity-55'
+                                      : isAtPlayhead
+                                        ? 'border-white bg-amber-300'
+                                        : overriddenByKf
+                                          ? 'border-amber-200 bg-rose-400 ring-1 ring-amber-400/80'
+                                          : isSelected
+                                            ? hasBones
+                                              ? 'border-sky-200 bg-sky-400'
+                                              : 'border-amber-200 bg-amber-500'
+                                            : 'border-[#5a6375] bg-[#8f99ad]'
                                   }`}
                                 />
                                 {hasFace && (

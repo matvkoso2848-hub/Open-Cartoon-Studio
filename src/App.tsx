@@ -33,9 +33,11 @@ import {
   cloneBoneTransform,
   cloneTransform,
   createDefaultProject,
+  createSampleWaveProject,
   createId,
   createIdentityTransform,
 } from './types/studio';
+import type { ClipAddMode } from './components/AnimationPanel';
 import { SceneController } from './engine/sceneController';
 import {
   evaluateBonePosesAtFrame,
@@ -143,6 +145,7 @@ export default function App() {
   isExportingVideoRef.current = isExportingVideo;
   const [pendingReplaceAction, setPendingReplaceAction] = useState<
     | { kind: 'new' }
+    | { kind: 'sample' }
     | { kind: 'load'; projectId: string; projectName?: string }
     | { kind: 'import'; file: File }
     | { kind: 'importPortable'; file: File }
@@ -1917,9 +1920,9 @@ export default function App() {
     [commitProjectEdit, pushToast],
   );
 
-  // Version 0.3 Clip Library, Layering & Blending Handlers
+  // Version 0.3 / V1.1 Clip Library, Layering & Blending Handlers
   const handleAddClipLayer = useCallback(
-    (objectId: string, clipId: string, startAtEnd: boolean) => {
+    (objectId: string, clipId: string, mode: ClipAddMode) => {
       const clip = findClipById(clipId, projectRef.current.customClips);
       if (!clip) return;
       setBlendPreviewActive(false);
@@ -1930,19 +1933,67 @@ export default function App() {
           objects: prev.objects.map((o) => {
             if (o.id !== objectId) return o;
             const prevLayers = o.clipLayers ?? [];
-            let startFrame = Math.round(currentFrameRef.current);
-            const blendFrames = Math.min(8, Math.floor(clip.durationFrames / 3));
-            if (startAtEnd && prevLayers.length > 0) {
-              const last = prevLayers[prevLayers.length - 1];
-              startFrame = Math.max(0, last.startFrame + last.durationFrames - blendFrames);
+            const clipDur = Math.max(1, clip.durationFrames);
+
+            if (mode === 'after') {
+              const maxEnd =
+                prevLayers.length > 0
+                  ? Math.max(...prevLayers.map((l) => l.startFrame + Math.max(1, l.durationFrames)))
+                  : 0;
+              const newLayer: AnimationClipInstance = {
+                id: createId('layer'),
+                clipId: clip.id,
+                startFrame: Math.max(0, maxEnd),
+                durationFrames: clipDur,
+                blendInFrames: 0,
+                blendOutFrames: 0,
+                weight: 1,
+                speed: 1,
+                loop: clip.loop,
+              };
+              return { ...o, clipLayers: [...prevLayers, newLayer] };
             }
+
+            if (mode === 'blend' && prevLayers.length > 0) {
+              let latestIdx = 0;
+              let maxEnd = prevLayers[0].startFrame + Math.max(1, prevLayers[0].durationFrames);
+              for (let i = 1; i < prevLayers.length; i++) {
+                const end = prevLayers[i].startFrame + Math.max(1, prevLayers[i].durationFrames);
+                if (end >= maxEnd) {
+                  maxEnd = end;
+                  latestIdx = i;
+                }
+              }
+              const latest = prevLayers[latestIdx];
+              const prevDur = Math.max(1, latest.durationFrames);
+              const rawOverlap = Math.min(8, Math.floor(prevDur / 3), Math.floor(clipDur / 3));
+              const overlap = Math.max(prevDur >= 2 && clipDur >= 2 ? 1 : 0, rawOverlap);
+              const startFrame = Math.max(0, maxEnd - overlap);
+              const updatedPrev = prevLayers.map((l, idx) =>
+                idx === latestIdx ? { ...l, blendOutFrames: overlap } : l,
+              );
+              const newLayer: AnimationClipInstance = {
+                id: createId('layer'),
+                clipId: clip.id,
+                startFrame,
+                durationFrames: clipDur,
+                blendInFrames: overlap,
+                blendOutFrames: 0,
+                weight: 1,
+                speed: 1,
+                loop: clip.loop,
+              };
+              return { ...o, clipLayers: [...updatedPrev, newLayer] };
+            }
+
+            // 'playhead' (or 'blend' when no previous layer exists)
             const newLayer: AnimationClipInstance = {
               id: createId('layer'),
               clipId: clip.id,
-              startFrame,
-              durationFrames: clip.durationFrames,
-              blendInFrames: blendFrames,
-              blendOutFrames: blendFrames,
+              startFrame: Math.max(0, Math.round(currentFrameRef.current)),
+              durationFrames: clipDur,
+              blendInFrames: 0,
+              blendOutFrames: 0,
               weight: 1,
               speed: 1,
               loop: clip.loop,
@@ -1950,9 +2001,23 @@ export default function App() {
             return { ...o, clipLayers: [...prevLayers, newLayer] };
           }),
         }),
-        { label: `Add clip "${clip.name}"` },
+        {
+          label:
+            mode === 'blend'
+              ? `Blend clip "${clip.name}"`
+              : mode === 'playhead'
+                ? `Add clip "${clip.name}" at playhead`
+                : `Add clip "${clip.name}" after`,
+        },
       );
-      pushToast('success', `Added "${clip.name}" clip layer.`);
+      pushToast(
+        'success',
+        mode === 'blend'
+          ? `Blended "${clip.name}" with previous clip.`
+          : mode === 'playhead'
+            ? `Added "${clip.name}" at frame ${Math.round(currentFrameRef.current)}.`
+            : `Added "${clip.name}" sequentially.`,
+      );
     },
     [commitProjectEdit, pushToast],
   );
@@ -2139,8 +2204,117 @@ export default function App() {
     [commitProjectEdit, pushToast],
   );
 
+  const handleToggleTrackMuted = useCallback(
+    (objectId: string) => {
+      const existing = projectRef.current.tracks[objectId];
+      if (!existing) return;
+      const nextMuted = !existing.muted;
+      commitProjectEdit(
+        (prev) => {
+          const t = prev.tracks[objectId];
+          if (!t) return prev;
+          const nextTrack = { ...t };
+          if (nextMuted) nextTrack.muted = true;
+          else delete nextTrack.muted;
+          return {
+            ...prev,
+            tracks: {
+              ...prev.tracks,
+              [objectId]: nextTrack,
+            },
+          };
+        },
+        { label: nextMuted ? 'Mute manual track' : 'Unmute manual track' },
+      );
+      pushToast(
+        'info',
+        nextMuted
+          ? 'Manual track muted — keyframes preserved.'
+          : 'Manual track unmuted — keyframes restored.',
+      );
+    },
+    [commitProjectEdit, pushToast],
+  );
+
+  const handleConvertSampleTrackToClip = useCallback(
+    (objectId: string) => {
+      const proj = projectRef.current;
+      const targetObj = proj.objects.find((o) => o.id === objectId);
+      const track = proj.tracks[objectId];
+      if (!targetObj || !track) return;
+      const created = createCustomClipFromTrack(
+        'Starter Wave',
+        track,
+        proj.timeline.fps,
+        targetObj.transform,
+        false,
+      );
+      if (!created) return;
+      const firstFrame = Math.min(...track.keyframes.map((k) => k.frame));
+      const newLayer: AnimationClipInstance = {
+        id: createId('layer'),
+        clipId: created.id,
+        startFrame: Math.max(0, firstFrame),
+        durationFrames: created.durationFrames,
+        blendInFrames: 0,
+        blendOutFrames: 0,
+        weight: 1,
+        speed: 1,
+        loop: false,
+      };
+
+      setBlendPreviewActive(false);
+      commitProjectEdit(
+        (prev) => {
+          const nextTracks = { ...prev.tracks };
+          if (nextTracks[objectId]) {
+            nextTracks[objectId] = { ...nextTracks[objectId], muted: true };
+          }
+          return {
+            ...prev,
+            customClips: [...(prev.customClips ?? []), created],
+            objects: prev.objects.map((o) =>
+              o.id === objectId
+                ? { ...o, clipLayers: [...(o.clipLayers ?? []), newLayer] }
+                : o,
+            ),
+            tracks: nextTracks,
+          };
+        },
+        { label: 'Convert starter wave to clip' },
+      );
+      pushToast('success', 'Converted starter wave to clip layer and muted manual track.');
+    },
+    [commitProjectEdit, pushToast],
+  );
+
+  const handleRemoveSampleTrack = useCallback(
+    (objectId: string) => {
+      if (!projectRef.current.tracks[objectId]) return;
+      commitProjectEdit(
+        (prev) => {
+          const nextTracks = { ...prev.tracks };
+          delete nextTracks[objectId];
+          return {
+            ...prev,
+            tracks: nextTracks,
+          };
+        },
+        { label: 'Remove starter wave track' },
+      );
+      pushToast('info', 'Removed starter wave track. Press Undo to restore.');
+    },
+    [commitProjectEdit, pushToast],
+  );
+
   const handleUpdateBlendPreview = useCallback(
     (patch: { active?: boolean; clipA?: string; clipB?: string; weight?: number }) => {
+      blendPreviewRef.current = {
+        active: patch.active ?? blendPreviewRef.current.active,
+        clipA: patch.clipA ?? blendPreviewRef.current.clipA,
+        clipB: patch.clipB ?? blendPreviewRef.current.clipB,
+        weight: patch.weight ?? blendPreviewRef.current.weight,
+      };
       if (patch.active !== undefined) setBlendPreviewActive(patch.active);
       if (patch.clipA !== undefined) setBlendPreviewA(patch.clipA);
       if (patch.clipB !== undefined) setBlendPreviewB(patch.clipB);
@@ -2508,6 +2682,25 @@ export default function App() {
     pushToast('info', 'Created a new project.');
   }, [clearAutosaveTimer, pushToast]);
 
+  const performLoadSampleProject = useCallback(() => {
+    clearAutosaveTimer();
+    const sample = createSampleWaveProject();
+    lastSavedAssetIdsRef.current = collectProjectAssetIds(sample);
+    setIsPlaying(false);
+    projectRef.current = sample;
+    setProject(sample);
+    historyRef.current?.setActiveProject(sample.id, true);
+    setSelectedId('char_demo_humanoid');
+    setSelectedBoneName(null);
+    setLiveBonePose(null);
+    setCurrentFrame(0);
+    setLivePreviewTransform(null);
+    saveCoordinatorRef.current?.reset(false);
+    setPendingReplaceAction(null);
+    window.setTimeout(() => controllerRef.current?.setCameraPreset('perspective'), 30);
+    pushToast('info', 'Loaded Sample Wave Project.');
+  }, [clearAutosaveTimer, pushToast]);
+
   const performLoadProjectById = useCallback(
     async (projectId: string) => {
       clearAutosaveTimer();
@@ -2577,6 +2770,14 @@ export default function App() {
       performNewProject();
     }
   }, [performNewProject]);
+
+  const handleRequestSampleProject = useCallback(() => {
+    if (hasUnsavedChangesRef.current) {
+      setPendingReplaceAction({ kind: 'sample' });
+    } else {
+      performLoadSampleProject();
+    }
+  }, [performLoadSampleProject]);
 
   const handleSaveProject = useCallback(async () => {
     await persistCurrentProject(true);
@@ -2731,6 +2932,8 @@ export default function App() {
     async (action: NonNullable<typeof pendingReplaceAction>) => {
       if (action.kind === 'new') {
         performNewProject();
+      } else if (action.kind === 'sample') {
+        performLoadSampleProject();
       } else if (action.kind === 'load') {
         await performLoadProjectById(action.projectId);
       } else if (action.kind === 'importPortable') {
@@ -2743,6 +2946,7 @@ export default function App() {
       performImportPortableProject,
       performImportProjectJSON,
       performLoadProjectById,
+      performLoadSampleProject,
       performNewProject,
     ],
   );
@@ -2894,15 +3098,17 @@ export default function App() {
     return kf?.interpolation ?? project.timeline.defaultInterpolation;
   }, [selectedTrack, roundedFrame, project.timeline.defaultInterpolation]);
 
+  const activeSelectedTrack = selectedTrack?.muted ? undefined : selectedTrack;
+
   const displayTransform: TransformData | null = useMemo(() => {
     if (!selectedObject) return null;
     if (livePreviewTransform) return livePreviewTransform;
-    if (selectedTrack) {
-      const evaluated = evaluateTrackAtFrame(selectedTrack, currentFrame);
+    if (activeSelectedTrack) {
+      const evaluated = evaluateTrackAtFrame(activeSelectedTrack, currentFrame);
       if (evaluated) return evaluated;
     }
     return selectedObject.transform;
-  }, [selectedObject, livePreviewTransform, selectedTrack, currentFrame]);
+  }, [selectedObject, livePreviewTransform, activeSelectedTrack, currentFrame]);
 
   const selectedRigInfo: RigInfo | null = selectedId ? rigInfos[selectedId] ?? null : null;
 
@@ -2912,8 +3118,8 @@ export default function App() {
     const boneInfo = selectedRigInfo.bones.find((b) => b.name === selectedBoneName);
     if (!boneInfo) return null;
 
-    if (selectedTrack) {
-      const animated = evaluateBonePosesAtFrame(selectedTrack, currentFrame);
+    if (activeSelectedTrack) {
+      const animated = evaluateBonePosesAtFrame(activeSelectedTrack, currentFrame);
       if (animated && animated[selectedBoneName]) {
         return animated[selectedBoneName];
       }
@@ -2925,26 +3131,26 @@ export default function App() {
       rotation: { ...boneInfo.restRotation },
       ...(boneInfo.canTranslate ? { position: { ...boneInfo.restPosition } } : {}),
     };
-  }, [selectedObject, selectedBoneName, selectedRigInfo, liveBonePose, selectedTrack, currentFrame]);
+  }, [selectedObject, selectedBoneName, selectedRigInfo, liveBonePose, activeSelectedTrack, currentFrame]);
 
   const displayFacePose: FacePoseData = useMemo(() => {
     if (!selectedObject) return createDefaultFacePose();
     const combined = evaluateCombinedFaceAtFrame(
-      selectedTrack,
+      activeSelectedTrack,
       currentFrame,
       selectedObject.facePose,
     );
     return combined ?? createDefaultFacePose();
-  }, [selectedObject, selectedTrack, currentFrame]);
+  }, [selectedObject, activeSelectedTrack, currentFrame]);
 
   const displayMorphWeights: Record<string, number> = useMemo(() => {
     if (!selectedObject) return {};
-    if (selectedTrack) {
-      const animated = evaluateMorphWeightsAtFrame(selectedTrack, currentFrame);
+    if (activeSelectedTrack) {
+      const animated = evaluateMorphWeightsAtFrame(activeSelectedTrack, currentFrame);
       if (animated) return animated;
     }
     return selectedObject.morphWeights ?? {};
-  }, [selectedObject, selectedTrack, currentFrame]);
+  }, [selectedObject, activeSelectedTrack, currentFrame]);
 
   const sharedInspectorProps = {
     selectedObject,
@@ -3020,6 +3226,9 @@ export default function App() {
     onBakeLayersToKeyframes: handleBakeLayersToKeyframes,
     onSaveTrackAsClip: handleSaveTrackAsClip,
     onDeleteCustomClip: handleDeleteCustomClip,
+    onToggleTrackMuted: handleToggleTrackMuted,
+    onConvertSampleTrackToClip: handleConvertSampleTrackToClip,
+    onRemoveSampleTrack: handleRemoveSampleTrack,
     onUpdateBlendPreview: handleUpdateBlendPreview,
     onApplyClipAtCurrentFrame: handleApplyClipAtCurrentFrame,
     embeddedClips: selectedObject ? embeddedClipsByObject[selectedObject.id] : undefined,
@@ -3275,6 +3484,7 @@ export default function App() {
         protectedAssetIds={collectProjectAssetIds(project)}
         onClose={() => setLoadModalOpen(false)}
         onLoadProject={handleLoadProjectById}
+        onLoadSampleProject={handleRequestSampleProject}
         onImportProjectJSON={handleImportProjectJSON}
         onExportPortableProject={handleExportPortableProject}
         onImportPortableProject={handleImportPortableProject}
@@ -3315,11 +3525,13 @@ export default function App() {
             <h2 className="font-display text-sm font-semibold text-[#f0f2f6]">
               {pendingReplaceAction.kind === 'new'
                 ? 'Start a new project?'
-                : pendingReplaceAction.kind === 'load'
-                  ? 'Load another project?'
-                  : pendingReplaceAction.kind === 'importPortable'
-                    ? 'Import portable project?'
-                    : 'Import JSON project?'}
+                : pendingReplaceAction.kind === 'sample'
+                  ? 'Load sample project?'
+                  : pendingReplaceAction.kind === 'load'
+                    ? 'Load another project?'
+                    : pendingReplaceAction.kind === 'importPortable'
+                      ? 'Import portable project?'
+                      : 'Import JSON project?'}
             </h2>
             <p className="mt-1.5 text-xs leading-relaxed text-[#a8b0bf]">
               You have unsaved changes in <strong className="text-[#e8eaee]">{project.name}</strong>.
@@ -3327,7 +3539,9 @@ export default function App() {
                 ? ` Opening "${pendingReplaceAction.projectName}" will replace your current workspace.`
                 : pendingReplaceAction.kind === 'import' || pendingReplaceAction.kind === 'importPortable'
                   ? ` Importing "${pendingReplaceAction.file.name}" will replace your current workspace.`
-                  : ' Starting a new project will replace your current workspace.'}
+                  : pendingReplaceAction.kind === 'sample'
+                    ? ' Loading the sample wave project will replace your current workspace.'
+                    : ' Starting a new project will replace your current workspace.'}
             </p>
             <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
               <button

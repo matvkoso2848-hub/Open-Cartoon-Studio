@@ -426,6 +426,8 @@ export interface AnimationTrack {
   /** Channel type reserved for future modular rig/face animation expansion */
   channel: 'transform' | 'skeleton' | 'morph';
   keyframes: Keyframe[];
+  /** When true, manual track keyframes are preserved but do not override clip layers or rest pose. */
+  muted?: boolean;
 }
 
 export interface TimelineConfig {
@@ -530,7 +532,127 @@ export function createId(prefix = 'obj'): string {
 
 export const CURRENT_SCHEMA_VERSION = 6;
 
-/** Builds a clean default starter project (schemaVersion 6) with the skinned 40-bone humanoid character (+X left, -X right, +Z front) and natural right-arm wave keyframes. */
+const LEGACY_SAMPLE_WAVE_KEYFRAMES: readonly Keyframe[] = [
+  {
+    frame: 0,
+    interpolation: 'smooth',
+    transform: {
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+    },
+    bonePoses: {
+      Spine: { rotation: { x: 0, y: 0, z: 0 } },
+      Head: { rotation: { x: 0, y: -6, z: 0 } },
+      RightUpperArm: { rotation: { x: 2, y: 0, z: -14 } },
+      RightForearm: { rotation: { x: -12, y: 0, z: 0 } },
+      RightHand: { rotation: { x: 0, y: 0, z: 0 } },
+    },
+  },
+  {
+    frame: 24,
+    interpolation: 'smooth',
+    transform: {
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { x: 0, y: -8, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+    },
+    bonePoses: {
+      Spine: { rotation: { x: 0, y: -3, z: 2 } },
+      Head: { rotation: { x: -2, y: -4, z: -4 } },
+      RightUpperArm: { rotation: { x: -78, y: -12, z: -70 } },
+      RightForearm: { rotation: { x: -86, y: 0, z: 0 } },
+      RightHand: { rotation: { x: 20, y: 0, z: 0 } },
+    },
+  },
+  {
+    frame: 36,
+    interpolation: 'smooth',
+    transform: {
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { x: 0, y: -8, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+    },
+    bonePoses: {
+      Spine: { rotation: { x: 0, y: -4, z: 1 } },
+      Head: { rotation: { x: -2, y: -5, z: -1 } },
+      RightUpperArm: { rotation: { x: -78, y: -12, z: -62 } },
+      RightForearm: { rotation: { x: -86, y: 0, z: 0 } },
+      RightHand: { rotation: { x: -16, y: 0, z: 0 } },
+    },
+  },
+  {
+    frame: 60,
+    interpolation: 'smooth',
+    transform: {
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+    },
+    bonePoses: {
+      Spine: { rotation: { x: 0, y: 0, z: 0 } },
+      Head: { rotation: { x: 0, y: -6, z: 0 } },
+      RightUpperArm: { rotation: { x: 2, y: 0, z: -14 } },
+      RightForearm: { rotation: { x: -12, y: 0, z: 0 } },
+      RightHand: { rotation: { x: 0, y: 0, z: 0 } },
+    },
+  },
+];
+
+function vec3ExactEqual(a: Vec3, b: Vec3): boolean {
+  return a.x === b.x && a.y === b.y && a.z === b.z;
+}
+
+/**
+ * Detects ONLY the exact unmodified legacy starter wave animation track.
+ * Returns false if any keyframe, bone rotation, transform, interpolation, or extra channel differs.
+ */
+export function isOriginalSampleWaveTrack(track: AnimationTrack | undefined): boolean {
+  if (!track || track.channel !== 'skeleton') return false;
+  if (track.keyframes.length !== LEGACY_SAMPLE_WAVE_KEYFRAMES.length) return false;
+
+  const sorted = [...track.keyframes].sort((a, b) => a.frame - b.frame);
+  for (let i = 0; i < LEGACY_SAMPLE_WAVE_KEYFRAMES.length; i++) {
+    const ref = LEGACY_SAMPLE_WAVE_KEYFRAMES[i];
+    const kf = sorted[i];
+    if (
+      kf.frame !== ref.frame ||
+      kf.interpolation !== ref.interpolation ||
+      kf.rigPose !== undefined ||
+      kf.facePose !== undefined ||
+      kf.eyePose !== undefined ||
+      kf.mouthPose !== undefined ||
+      kf.expressionName !== undefined ||
+      kf.morphWeights !== undefined
+    ) {
+      return false;
+    }
+    if (
+      !vec3ExactEqual(kf.transform.position, ref.transform.position) ||
+      !vec3ExactEqual(kf.transform.rotation, ref.transform.rotation) ||
+      !vec3ExactEqual(kf.transform.scale, ref.transform.scale)
+    ) {
+      return false;
+    }
+    const refBones = ref.bonePoses!;
+    const kfBones = kf.bonePoses;
+    if (!kfBones) return false;
+    const refKeys = Object.keys(refBones);
+    const kfKeys = Object.keys(kfBones);
+    if (kfKeys.length !== refKeys.length) return false;
+    for (let b = 0; b < refKeys.length; b++) {
+      const name = refKeys[b];
+      const rb = refBones[name];
+      const kb = kfBones[name];
+      if (!kb || kb.position !== undefined || !vec3ExactEqual(kb.rotation, rb.rotation)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/** Builds a clean default project (schemaVersion 6) with no hidden demo animation keyframes. */
 export function createDefaultProject(): StudioProject {
   const now = new Date().toISOString();
   const humanoidId = 'char_demo_humanoid';
@@ -575,76 +697,27 @@ export function createDefaultProject(): StudioProject {
         color: '#5a7fa6',
       },
     ],
+    tracks: {},
+  };
+}
+
+/** Builds an explicit Sample Project showcasing the original right-arm wave keyframes. */
+export function createSampleWaveProject(): StudioProject {
+  const base = createDefaultProject();
+  const humanoidId = base.objects[0].id;
+  return {
+    ...base,
+    name: 'Sample Wave Scene',
     tracks: {
       [humanoidId]: {
         objectId: humanoidId,
         channel: 'skeleton',
-        keyframes: [
-          {
-            frame: 0,
-            interpolation: 'smooth',
-            transform: {
-              position: { x: 0, y: 0, z: 0 },
-              rotation: { x: 0, y: 0, z: 0 },
-              scale: { x: 1, y: 1, z: 1 },
-            },
-            bonePoses: {
-              Spine: { rotation: { x: 0, y: 0, z: 0 } },
-              Head: { rotation: { x: 0, y: -6, z: 0 } },
-              RightUpperArm: { rotation: { x: 2, y: 0, z: -14 } },
-              RightForearm: { rotation: { x: -12, y: 0, z: 0 } },
-              RightHand: { rotation: { x: 0, y: 0, z: 0 } },
-            },
-          },
-          {
-            frame: 24,
-            interpolation: 'smooth',
-            transform: {
-              position: { x: 0, y: 0, z: 0 },
-              rotation: { x: 0, y: -8, z: 0 },
-              scale: { x: 1, y: 1, z: 1 },
-            },
-            bonePoses: {
-              Spine: { rotation: { x: 0, y: -3, z: 2 } },
-              Head: { rotation: { x: -2, y: -4, z: -4 } },
-              RightUpperArm: { rotation: { x: -78, y: -12, z: -70 } },
-              RightForearm: { rotation: { x: -86, y: 0, z: 0 } },
-              RightHand: { rotation: { x: 20, y: 0, z: 0 } },
-            },
-          },
-          {
-            frame: 36,
-            interpolation: 'smooth',
-            transform: {
-              position: { x: 0, y: 0, z: 0 },
-              rotation: { x: 0, y: -8, z: 0 },
-              scale: { x: 1, y: 1, z: 1 },
-            },
-            bonePoses: {
-              Spine: { rotation: { x: 0, y: -4, z: 1 } },
-              Head: { rotation: { x: -2, y: -5, z: -1 } },
-              RightUpperArm: { rotation: { x: -78, y: -12, z: -62 } },
-              RightForearm: { rotation: { x: -86, y: 0, z: 0 } },
-              RightHand: { rotation: { x: -16, y: 0, z: 0 } },
-            },
-          },
-          {
-            frame: 60,
-            interpolation: 'smooth',
-            transform: {
-              position: { x: 0, y: 0, z: 0 },
-              rotation: { x: 0, y: 0, z: 0 },
-              scale: { x: 1, y: 1, z: 1 },
-            },
-            bonePoses: {
-              Spine: { rotation: { x: 0, y: 0, z: 0 } },
-              Head: { rotation: { x: 0, y: -6, z: 0 } },
-              RightUpperArm: { rotation: { x: 2, y: 0, z: -14 } },
-              RightForearm: { rotation: { x: -12, y: 0, z: 0 } },
-              RightHand: { rotation: { x: 0, y: 0, z: 0 } },
-            },
-          },
-        ],
+        keyframes: LEGACY_SAMPLE_WAVE_KEYFRAMES.map((kf) => ({
+          frame: kf.frame,
+          interpolation: kf.interpolation,
+          transform: cloneTransform(kf.transform),
+          ...(kf.bonePoses ? { bonePoses: cloneBonePoses(kf.bonePoses) } : {}),
+        })),
       },
     },
   };

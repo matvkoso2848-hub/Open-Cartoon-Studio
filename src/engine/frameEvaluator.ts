@@ -210,11 +210,13 @@ export function evaluateObjectAtFrame(
   blendPreview: BlendPreviewConfig | undefined,
   isSelected: boolean,
   objectIndex: number,
+  timelineDuration?: number,
 ): EvaluatedObjectFrame {
   const safeFps = Math.max(1, fps);
   const timeSec = frame / safeFps;
+  const activeTrack = track?.muted ? undefined : track;
 
-  const baseT = evaluateTrackAtFrame(track, frame) ?? obj.transform;
+  const baseT = evaluateTrackAtFrame(activeTrack, frame) ?? obj.transform;
   const nextT = cloneTransform(baseT);
 
   // Live A<->B blend preview applies strictly to procedural humanoids (never imported GLTF rigs)
@@ -227,7 +229,7 @@ export function evaluateObjectAtFrame(
       clipEval = evaluateBlendPreview(clipA, clipB, norm, blendPreview.weight);
     }
   } else if (obj.clipLayers && obj.clipLayers.length > 0) {
-    clipEval = evaluateClipLayersAtFrame(obj.clipLayers, allClips, frame);
+    clipEval = evaluateClipLayersAtFrame(obj.clipLayers, allClips, frame, timelineDuration);
   }
 
   if (clipEval) {
@@ -239,7 +241,7 @@ export function evaluateObjectAtFrame(
     nextT.rotation.z += clipEval.rootOffsetRot.z;
   }
 
-  const trackBones = evaluateBonePosesAtFrame(track, frame);
+  const trackBones = evaluateBonePosesAtFrame(activeTrack, frame);
   const bonePoses =
     clipEval && Object.keys(clipEval.bonePoses).length > 0
       ? trackBones
@@ -248,7 +250,7 @@ export function evaluateObjectAtFrame(
       : trackBones;
 
   const baseFace = evaluateCombinedFaceAtFrame(
-    track,
+    activeTrack,
     frame,
     clipEval?.facePose ?? obj.facePose ?? null,
   );
@@ -264,7 +266,7 @@ export function evaluateObjectAtFrame(
         })
       : null;
 
-  const trackMorphs = evaluateMorphWeightsAtFrame(track, frame);
+  const trackMorphs = evaluateMorphWeightsAtFrame(activeTrack, frame);
   const morphWeights = trackMorphs ?? obj.morphWeights ?? null;
 
   return {
@@ -301,6 +303,7 @@ export function evaluateSceneAtFrame(
       context.blendPreview,
       context.selectedObjectId === obj.id,
       idx,
+      project.timeline.duration,
     );
     transforms[obj.id] = evalObj.transform;
     bonePoses[obj.id] = evalObj.bonePoses;
@@ -511,13 +514,15 @@ export function computeObjectEvaluationSignature(
       h = hashInt(h, l.blendInFrames);
       h = hashInt(h, l.blendOutFrames);
       h = hashInt(h, l.weight);
+      h = hashBool(h, l.loop);
       h = hashBool(h, l.muted);
       h = hashClipAsset(h, allClips.find((c) => c.id === l.clipId));
     }
   }
 
-  // Track keyframes (transforms + bone poses)
-  if (track && track.keyframes.length > 0) {
+  // Track mute flag + keyframes (transforms + bone poses)
+  h = hashBool(h, track?.muted);
+  if (track && !track.muted && track.keyframes.length > 0) {
     h = hashInt(h, track.keyframes.length);
     for (let i = 0; i < track.keyframes.length; i++) {
       const kf = track.keyframes[i];
@@ -761,6 +766,7 @@ export function evaluateProceduralCharacterPose(
       options.blendPreview,
       isSelected,
       options.objectIndex,
+      options.durationFrames,
     );
 
   const smSettings = obj.secondaryMotionConfig;
@@ -891,6 +897,7 @@ export function evaluateProceduralCharacterPose(
           options.blendPreview,
           isSelected,
           options.objectIndex,
+          options.durationFrames,
         );
         applyRootTransform(root, sampleEval.transform);
         applyAuthoredLayersToRig(root, rig, obj, sampleEval.bonePoses);

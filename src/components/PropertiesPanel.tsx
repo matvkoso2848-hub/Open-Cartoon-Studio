@@ -44,7 +44,7 @@ import {
 } from '../engine/characterProportions';
 import { RigPanel } from './RigPanel';
 import { FacePanel } from './FacePanel';
-import { AnimationPanel } from './AnimationPanel';
+import { AnimationPanel, type ClipAddMode } from './AnimationPanel';
 
 interface PropertiesPanelProps {
   selectedObject: SceneObjectData | null;
@@ -120,7 +120,7 @@ interface PropertiesPanelProps {
   blendPreviewA: string;
   blendPreviewB: string;
   blendPreviewWeight: number;
-  onAddClipLayer: (objectId: string, clipId: string, startAtEnd: boolean) => void;
+  onAddClipLayer: (objectId: string, clipId: string, mode: ClipAddMode) => void;
   onUpdateClipLayer: (
     objectId: string,
     layerId: string,
@@ -131,6 +131,9 @@ interface PropertiesPanelProps {
   onBakeLayersToKeyframes: (objectId: string) => void;
   onSaveTrackAsClip: (objectId: string, name: string) => void;
   onDeleteCustomClip: (clipId: string) => void;
+  onToggleTrackMuted?: (objectId: string) => void;
+  onConvertSampleTrackToClip?: (objectId: string) => void;
+  onRemoveSampleTrack?: (objectId: string) => void;
   onUpdateBlendPreview: (patch: {
     active?: boolean;
     clipA?: string;
@@ -344,6 +347,9 @@ export function PropertiesPanel({
   onBakeLayersToKeyframes,
   onSaveTrackAsClip,
   onDeleteCustomClip,
+  onToggleTrackMuted,
+  onConvertSampleTrackToClip,
+  onRemoveSampleTrack,
   onUpdateBlendPreview,
   onApplyClipAtCurrentFrame,
   embeddedClips,
@@ -539,6 +545,9 @@ export function PropertiesPanel({
           onBakeLayersToKeyframes={onBakeLayersToKeyframes}
           onSaveTrackAsClip={onSaveTrackAsClip}
           onDeleteCustomClip={onDeleteCustomClip}
+          onToggleTrackMuted={onToggleTrackMuted}
+          onConvertSampleTrackToClip={onConvertSampleTrackToClip}
+          onRemoveSampleTrack={onRemoveSampleTrack}
           onUpdateBlendPreview={onUpdateBlendPreview}
           onApplyClipAtCurrentFrame={onApplyClipAtCurrentFrame}
           embeddedClips={embeddedClips}

@@ -22,8 +22,11 @@ import {
   EmbeddedClipInfo,
   EmbeddedPlaybackState,
   SceneObjectData,
+  isOriginalSampleWaveTrack,
 } from '../types/studio';
 import { getAllClips } from '../engine/animationLibrary';
+
+export type ClipAddMode = 'after' | 'playhead' | 'blend';
 
 interface AnimationPanelProps {
   selectedObject: SceneObjectData;
@@ -35,7 +38,7 @@ interface AnimationPanelProps {
   blendPreviewA: string;
   blendPreviewB: string;
   blendPreviewWeight: number;
-  onAddClipLayer: (objectId: string, clipId: string, startAtEnd: boolean) => void;
+  onAddClipLayer: (objectId: string, clipId: string, mode: ClipAddMode) => void;
   onUpdateClipLayer: (
     objectId: string,
     layerId: string,
@@ -46,6 +49,9 @@ interface AnimationPanelProps {
   onBakeLayersToKeyframes: (objectId: string) => void;
   onSaveTrackAsClip: (objectId: string, name: string) => void;
   onDeleteCustomClip: (clipId: string) => void;
+  onToggleTrackMuted?: (objectId: string) => void;
+  onConvertSampleTrackToClip?: (objectId: string) => void;
+  onRemoveSampleTrack?: (objectId: string) => void;
   onUpdateBlendPreview: (patch: {
     active?: boolean;
     clipA?: string;
@@ -95,6 +101,9 @@ export function AnimationPanel({
   onBakeLayersToKeyframes,
   onSaveTrackAsClip,
   onDeleteCustomClip,
+  onToggleTrackMuted,
+  onConvertSampleTrackToClip,
+  onRemoveSampleTrack,
   onUpdateBlendPreview,
   onApplyClipAtCurrentFrame,
   embeddedClips,
@@ -110,6 +119,8 @@ export function AnimationPanel({
   const allClips = useMemo(() => getAllClips(customClips), [customClips]);
   const layers = selectedObject.clipLayers ?? [];
   const hasTrackKeys = Boolean(track && track.keyframes.length > 0);
+  const trackMuted = Boolean(track?.muted);
+  const isLegacySampleWave = useMemo(() => isOriginalSampleWaveTrack(track), [track]);
   const roundedFrame = Math.round(currentFrame);
 
   const resolvedEmbeddedClips = useMemo<EmbeddedClipInfo[]>(() => {
@@ -466,25 +477,48 @@ export function AnimationPanel({
                 )}
               </div>
 
-              <div className="flex items-center gap-1">
+              <div className="grid grid-cols-2 gap-1">
                 <button
                   type="button"
-                  onClick={() => onAddClipLayer(selectedObject.id, clip.id, layers.length > 0)}
+                  onClick={() => onAddClipLayer(selectedObject.id, clip.id, 'after')}
                   title={
                     layers.length > 0
-                      ? 'Blend this clip right after the last layer'
-                      : 'Add clip starting at current frame'
+                      ? 'Place immediately after the latest clip with zero overlap'
+                      : 'Add clip starting at frame 0'
                   }
-                  className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded bg-amber-500/15 px-1.5 text-[10px] font-medium text-amber-300 ring-1 ring-inset ring-amber-500/35 hover:bg-amber-500/25"
+                  className="inline-flex h-7 items-center justify-center gap-0.5 rounded bg-amber-500/15 px-1 text-[10px] font-medium text-amber-300 ring-1 ring-inset ring-amber-500/35 hover:bg-amber-500/25"
                 >
-                  <Plus className="h-3 w-3" />
-                  <span>{layers.length > 0 ? 'Blend' : 'Add'}</span>
+                  <Plus className="h-3 w-3 shrink-0" />
+                  <span className="truncate">Add After</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onAddClipLayer(selectedObject.id, clip.id, 'playhead')}
+                  title={`Add clip at playhead (Frame ${roundedFrame})`}
+                  aria-label={`Add ${clip.name} at playhead`}
+                  className="inline-flex h-7 items-center justify-center rounded border border-[#323947] bg-[#1a1f28] px-1 text-[10px] font-medium text-[#cfd5e2] hover:border-[#4b556b] hover:text-white"
+                >
+                  <span className="truncate">Playhead</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={layers.length === 0}
+                  onClick={() => onAddClipLayer(selectedObject.id, clip.id, 'blend')}
+                  title={
+                    layers.length > 0
+                      ? 'Overlap and crossfade with the latest clip (up to 8 frames)'
+                      : 'Add a clip first before blending'
+                  }
+                  className="inline-flex h-7 items-center justify-center gap-0.5 rounded bg-sky-500/15 px-1 text-[10px] font-medium text-sky-300 ring-1 ring-inset ring-sky-500/35 hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Blend className="h-3 w-3 shrink-0" />
+                  <span className="truncate">Blend</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => onApplyClipAtCurrentFrame(selectedObject.id, clip.id)}
                   title={`Stamp clip pose at Frame ${roundedFrame}`}
-                  className="inline-flex h-7 items-center justify-center rounded border border-[#323947] px-1.5 text-[10px] text-[#b7becb] hover:border-[#475166] hover:text-white"
+                  className="inline-flex h-7 items-center justify-center rounded border border-[#323947] px-1 text-[10px] text-[#b7becb] hover:border-[#475166] hover:text-white"
                 >
                   Pose
                 </button>
@@ -493,6 +527,84 @@ export function AnimationPanel({
           ))}
         </div>
       </section>
+
+      {/* Manual Keyframes Control & Legacy Sample Hint */}
+      {hasTrackKeys && (
+        <section className="border-b border-[#2c313d] bg-[#161a22] p-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-[#e2e6ee]">Manual Track</div>
+              <div className="font-mono-num text-[10px] text-[#8a93a5]">
+                {track!.keyframes.length} keyframe{track!.keyframes.length === 1 ? '' : 's'} ·{' '}
+                {trackMuted ? 'Muted (clips unaffected)' : 'Active (overrides clip bones)'}
+              </div>
+            </div>
+            {onToggleTrackMuted && (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={trackMuted}
+                onClick={() => onToggleTrackMuted(selectedObject.id)}
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded border px-2.5 text-[11px] font-medium transition-colors ${
+                  trackMuted
+                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                    : 'border-[#343c4c] bg-[#1e232d] text-[#d4d9e3] hover:border-[#4b556b] hover:text-white'
+                }`}
+              >
+                {trackMuted ? (
+                  <>
+                    <VolumeX className="h-3.5 w-3.5" />
+                    <span>Unmute</span>
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="h-3.5 w-3.5" />
+                    <span>Mute</span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+
+          {isLegacySampleWave && (
+            <div className="mt-2.5 rounded border border-amber-500/35 bg-amber-500/10 p-2 text-[10px] text-amber-100">
+              <p className="mb-1.5 leading-snug text-amber-200">
+                Original starter wave animation detected on this manual track. It will override clip
+                layers unless muted or removed.
+              </p>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {onToggleTrackMuted && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleTrackMuted(selectedObject.id)}
+                    className="h-7 rounded border border-amber-400/40 bg-[#1a1f28] px-2 font-medium text-amber-200 hover:bg-[#242b38]"
+                  >
+                    {trackMuted ? 'Unmute' : 'Mute'}
+                  </button>
+                )}
+                {onConvertSampleTrackToClip && (
+                  <button
+                    type="button"
+                    onClick={() => onConvertSampleTrackToClip(selectedObject.id)}
+                    className="h-7 rounded border border-sky-400/40 bg-sky-500/15 px-2 font-medium text-sky-200 hover:bg-sky-500/25"
+                  >
+                    Convert to Clip
+                  </button>
+                )}
+                {onRemoveSampleTrack && (
+                  <button
+                    type="button"
+                    onClick={() => onRemoveSampleTrack(selectedObject.id)}
+                    className="h-7 rounded border border-rose-400/40 bg-rose-500/15 px-2 font-medium text-rose-200 hover:bg-rose-500/25"
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Live A <-> B Blend Preview */}
       <section className="border-b border-[#2c313d] bg-[#171b23] p-3">
@@ -587,13 +699,20 @@ export function AnimationPanel({
 
         {layers.length === 0 ? (
           <p className="rounded border border-dashed border-[#2f3644] px-3 py-3 text-center text-[11px] text-[#7c8596]">
-            No clip layers yet. Tap <strong>Add</strong> or <strong>Blend</strong> above to sequence
-            smooth transitions on the timeline.
+            No clip layers yet. Use <strong>Add After</strong>, <strong>Playhead</strong>, or{' '}
+            <strong>Blend</strong> above to sequence clips on the timeline.
           </p>
         ) : (
           <div className="space-y-2">
             {layers.map((layer) => {
               const clip = allClips.find((c) => c.id === layer.clipId);
+              const safeSpeed = Math.max(0.1, layer.speed || 1);
+              const cycleFrames = clip ? clip.durationFrames / safeSpeed : 0;
+              const cycles = cycleFrames > 0 ? layer.durationFrames / cycleFrames : 0;
+              const cycleRemainder = Math.abs(cycles - Math.round(cycles));
+              const isPartialLoop = Boolean(layer.loop && clip && cycleRemainder > 0.02);
+              const snappedFrames =
+                cycleFrames > 0 ? Math.max(1, Math.round(Math.max(1, Math.round(cycles)) * cycleFrames)) : layer.durationFrames;
               return (
                 <div
                   key={layer.id}
@@ -604,10 +723,37 @@ export function AnimationPanel({
                   }`}
                 >
                   <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="truncate text-[11px] font-medium text-[#e6e9ef]">
-                      {clip?.name ?? layer.clipId}
-                    </span>
+                    <div className="min-w-0">
+                      <span className="block truncate text-[11px] font-medium text-[#e6e9ef]">
+                        {clip?.name ?? layer.clipId}
+                      </span>
+                      <span className="font-mono-num text-[9px] text-[#7c8596]">
+                        {layer.startFrame}f–{layer.startFrame + layer.durationFrames}f
+                        {clip ? ` · 1 cycle = ${Number.isInteger(cycleFrames) ? cycleFrames : cycleFrames.toFixed(1)}f` : ''}
+                      </span>
+                    </div>
                     <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={layer.loop}
+                        onClick={() =>
+                          onUpdateClipLayer(selectedObject.id, layer.id, { loop: !layer.loop })
+                        }
+                        title={
+                          layer.loop
+                            ? 'Loop enabled — repeats within assigned range'
+                            : 'Loop disabled — holds final pose for remainder'
+                        }
+                        className={`inline-flex h-6 items-center gap-0.5 rounded border px-1.5 text-[10px] font-medium transition-colors ${
+                          layer.loop
+                            ? 'border-sky-500/50 bg-sky-500/20 text-sky-300'
+                            : 'border-[#2f3644] bg-[#1a1f28] text-[#8d96a8] hover:text-white'
+                        }`}
+                      >
+                        <Repeat className="h-2.5 w-2.5" />
+                        <span>{layer.loop ? 'Loop' : 'Once'}</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() =>
@@ -632,6 +778,24 @@ export function AnimationPanel({
                       </button>
                     </div>
                   </div>
+                  {isPartialLoop && (
+                    <div className="mb-1.5 flex items-center justify-between gap-2 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-1 text-[9px] text-amber-200">
+                      <span>
+                        Ends at {cycles.toFixed(2)} cycles (partial loop)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateClipLayer(selectedObject.id, layer.id, {
+                            durationFrames: snappedFrames,
+                          })
+                        }
+                        className="font-mono-num shrink-0 rounded border border-amber-400/40 bg-[#1a1f28] px-1.5 py-0.5 font-medium text-amber-200 hover:bg-[#252d3a]"
+                      >
+                        Snap {snappedFrames}f
+                      </button>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-3 gap-1.5 text-[10px]">
                     <label className="flex flex-col gap-0.5 text-[#8a93a5]">
