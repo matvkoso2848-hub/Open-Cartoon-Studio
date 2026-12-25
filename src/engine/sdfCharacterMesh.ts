@@ -373,10 +373,22 @@ export function extractSurfaceNetsMesh(opts: SurfaceNetsOptions): THREE.BufferGe
   const posArr = new Float32Array(verts);
   const rawTris: number[] = [];
 
-  // Helper to emit a quad oriented along exact outward SDF sign
+  // Helper to emit a quad oriented along exact outward SDF sign.
+  // Tracks interior edge-use counts so saddle quads never reuse a diagonal already shared by 2 triangles
+  // (eliminating rare 4-triangle non-manifold pinch edges in tight creases and finger tips).
+  const triEdgeCounts = new Map<number, number>();
+  const edgeKey = (u: number, v: number): number => {
+    const lo = u < v ? u : v;
+    const hi = u < v ? v : u;
+    return lo * 131072 + hi;
+  };
+  const bumpEdge = (u: number, v: number) => {
+    const k = edgeKey(u, v);
+    triEdgeCounts.set(k, (triEdgeCounts.get(k) ?? 0) + 1);
+  };
   const emitQuad = (a: number, b: number, c: number, d: number, flip: boolean) => {
     if (a < 0 || b < 0 || c < 0 || d < 0) return;
-    // Split along shorter diagonal for balanced triangle aspect ratios
+    // Split along shorter diagonal unless doing so creates a non-manifold edge (> 2 incident triangles)
     const dac =
       Math.pow(posArr[a * 3] - posArr[c * 3], 2) +
       Math.pow(posArr[a * 3 + 1] - posArr[c * 3 + 1], 2) +
@@ -386,19 +398,31 @@ export function extractSurfaceNetsMesh(opts: SurfaceNetsOptions): THREE.BufferGe
       Math.pow(posArr[b * 3 + 1] - posArr[d * 3 + 1], 2) +
       Math.pow(posArr[b * 3 + 2] - posArr[d * 3 + 2], 2);
 
-    if (dac <= dbd) {
+    const acBusy = (triEdgeCounts.get(edgeKey(a, c)) ?? 0) >= 2;
+    const bdBusy = (triEdgeCounts.get(edgeKey(b, d)) ?? 0) >= 2;
+    const useAC = acBusy && !bdBusy ? false : bdBusy && !acBusy ? true : dac <= dbd;
+
+    if (useAC) {
       if (flip) {
         rawTris.push(a, c, b, a, d, c);
       } else {
         rawTris.push(a, b, c, a, c, d);
       }
+      bumpEdge(a, c);
+      bumpEdge(a, c);
     } else {
       if (flip) {
         rawTris.push(a, d, b, b, d, c);
       } else {
         rawTris.push(a, b, d, b, c, d);
       }
+      bumpEdge(b, d);
+      bumpEdge(b, d);
     }
+    bumpEdge(a, b);
+    bumpEdge(b, c);
+    bumpEdge(c, d);
+    bumpEdge(d, a);
   };
 
   // 3) Connect dual quads across every sign-changing interior grid edge
@@ -595,6 +619,65 @@ export function extractSurfaceNetsMesh(opts: SurfaceNetsOptions): THREE.BufferGe
         posArr[i3 + 2] = c2z;
       }
     }
+  }
+
+  // 7b) Guarded anti-sliver relaxation: gently spreads pinched vertices incident to very short
+  // edges (< 0.28 * cellSize) without softening sculpted details or increasing triangle count.
+  const minEdgeThreshSq = Math.pow(cellSize * 0.28, 2);
+  const sliverBlend = 0.42;
+  const maxDrift = cellSize * 0.26;
+  const pinched = new Uint8Array(vertCount);
+  const relaxTmp = new Float32Array(posArr.length);
+  for (let pass = 0; pass < 3; pass++) {
+    pinched.fill(0);
+    let anyPinched = false;
+    for (let t = 0; t < rawTris.length; t += 3) {
+      const i0 = rawTris[t], i1 = rawTris[t + 1], i2 = rawTris[t + 2];
+      const checkPair = (u: number, v: number) => {
+        const dx = posArr[u * 3] - posArr[v * 3];
+        const dy = posArr[u * 3 + 1] - posArr[v * 3 + 1];
+        const dz = posArr[u * 3 + 2] - posArr[v * 3 + 2];
+        if (dx * dx + dy * dy + dz * dz < minEdgeThreshSq) {
+          pinched[u] = 1;
+          pinched[v] = 1;
+          anyPinched = true;
+        }
+      };
+      checkPair(i0, i1);
+      checkPair(i1, i2);
+      checkPair(i2, i0);
+    }
+    if (!anyPinched) break;
+    relaxTmp.set(posArr);
+    for (let i = 0; i < vertCount; i++) {
+      if (!pinched[i]) continue;
+      const nb = neighbors[i];
+      if (nb.length === 0) continue;
+      const i3 = i * 3;
+      let ax = 0, ay = 0, az = 0;
+      for (let k = 0; k < nb.length; k++) {
+        const j3 = nb[k] * 3;
+        ax += posArr[j3];
+        ay += posArr[j3 + 1];
+        az += posArr[j3 + 2];
+      }
+      const inv = 1 / nb.length;
+      const dx = (ax * inv - posArr[i3]) * sliverBlend;
+      const dy = (ay * inv - posArr[i3 + 1]) * sliverBlend;
+      const dz = (az * inv - posArr[i3 + 2]) * sliverBlend;
+      const dLen = Math.hypot(dx, dy, dz);
+      const scale = dLen > maxDrift ? maxDrift / dLen : 1;
+      const nx = posArr[i3] + dx * scale;
+      const ny = posArr[i3 + 1] + dy * scale;
+      const nz = posArr[i3 + 2] + dz * scale;
+      // Keep relaxed vertex close to the true SDF surface
+      if (Math.abs(sdf(nx, ny, nz)) < cellSize * 0.45) {
+        relaxTmp[i3] = nx;
+        relaxTmp[i3 + 1] = ny;
+        relaxTmp[i3 + 2] = nz;
+      }
+    }
+    posArr.set(relaxTmp);
   }
 
   // 8) Compute analytical SDF gradient ONCE per vertex (reused for both outward winding verification & normal blending)

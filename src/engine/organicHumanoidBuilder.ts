@@ -511,11 +511,13 @@ export function createUnifiedBodyOrganicMesh(
       // Scale armpit blend height to actual upper-arm length so compact presets (chibi/stocky)
       // never fuse the upper arm down near the elbow!
       const uArmLen = Math.hypot(a.pEl.x - a.pUp.x, a.pEl.y - a.pUp.y, a.pEl.z - a.pUp.z);
-      const shLowOff = Math.min(0.16, Math.max(0.072, 0.4 * uArmLen));
-      const shHighOff = Math.min(0.028, Math.max(0.014, 0.08 * uArmLen));
+      const shLowOff = Math.min(0.165, Math.max(0.082, 0.44 * uArmLen));
+      const shHighOff = Math.min(0.032, Math.max(0.016, 0.09 * uArmLen));
       const shoulderBlend = smoothstep(a.pUp.y - shLowOff, a.pUp.y + shHighOff, y);
-      // Soft floor avoids razor-thin armpit creases that produce extreme stretch/flips on stocky/chibi
-      const kArm = 0.016 + 0.046 * shoulderBlend;
+      // Broader armpit floor eliminates pinched V-creases that cause extreme overhead stretches & slivers
+      const thickBias = Math.max(0, thick - 0.95) * 0.024 + Math.max(0, chS - 1.0) * 0.014;
+      const kMin = Math.min(0.048, Math.max(0.024, 0.095 * uArmLen) + thickBias);
+      const kArm = kMin + 0.044 * shoulderBlend;
       d = smin(d, evalArmSDF(a, x, y, z), kArm);
     }
     for (const l of legPts) {
@@ -653,16 +655,27 @@ export function createUnifiedBodyOrganicMesh(
   const vertRegion = new Uint8Array(vCount);
   const armLowY = armPts.map((a) => {
     const uArmLen = Math.hypot(a.pEl.x - a.pUp.x, a.pEl.y - a.pUp.y, a.pEl.z - a.pUp.z);
-    return a.pUp.y - Math.min(0.16, Math.max(0.072, 0.4 * uArmLen));
+    return a.pUp.y - Math.min(0.165, Math.max(0.082, 0.44 * uArmLen));
   });
   const armHighY = armPts.map((a) => {
     const uArmLen = Math.hypot(a.pEl.x - a.pUp.x, a.pEl.y - a.pUp.y, a.pEl.z - a.pUp.z);
-    return a.pUp.y + Math.min(0.028, Math.max(0.014, 0.08 * uArmLen));
+    return a.pUp.y + Math.min(0.032, Math.max(0.016, 0.09 * uArmLen));
   });
-  const armForeGuardY = armPts.map((a) => {
-    const uArmLen = Math.hypot(a.pEl.x - a.pUp.x, a.pEl.y - a.pUp.y, a.pEl.z - a.pUp.z);
-    return a.pUp.y - 0.18 * uArmLen;
-  });
+
+  // Compute exact live crotch bottom Y directly from the extracted mesh so the midline anchor
+  // adapts automatically to EVERY proportion preset & custom slider (zero x=0 cliff, zero knee pinning!).
+  const avgKneeY = (legPts[0].pKn.y + legPts[1].pKn.y) * 0.5;
+  let crotchY = pHips.y - 0.16;
+  for (let i = 0; i < vCount; i++) {
+    const vy = pos.getY(i);
+    if (vy < pHips.y - 0.05 && vy > avgKneeY && Math.abs(pos.getX(i)) < 0.025 && vy < crotchY) {
+      crotchY = vy;
+    }
+  }
+  const crotchClearance = Math.max(0.06, crotchY - avgKneeY);
+  const crotchFloorY = crotchY - Math.min(0.11, 0.55 * crotchClearance);
+  const beltBotY = beltY - beltHalf;
+  const hipHalfSpan = 0.088 * (0.82 + 0.18 * hiW);
 
   for (let i = 0; i < vCount; i++) {
     const vx = pos.getX(i);
@@ -710,15 +723,24 @@ export function createUnifiedBodyOrganicMesh(
       const bLen = Math.hypot(bx, by, bz) || 1;
       const sEl = ((vx - a.pEl.x) * bx + (vy - a.pEl.y) * by + (vz - a.pEl.z) * bz) / bLen;
 
-      // Smooth UpperArm <-> Forearm transition across elbow bisector plane
-      const elBlend = 0.064 * (0.85 + 0.15 * thick);
-      const wForePhase = smoothstep(-elBlend, elBlend, sEl);
+      // Smooth UpperArm <-> Forearm transition scaled to actual arm length so compact builds
+      // (Chibi, Stocky) never bleed forearm weights up into the chest/armpit bridge nor create a cliff.
+      const elBlend = Math.min(0.072 * (0.85 + 0.15 * thick), u1Len * 0.24);
+      const rawForePhase = smoothstep(-elBlend, elBlend, sEl);
+      const foreClearance = scale >= 0.995 ? 1 : 0;
+      const wForePhase = rawForePhase * foreClearance;
       // Keep clavicle/shoulder bridge focused inboard of the deltoid cap so raised arms retain
-      // full rounded shoulder volume without LBS midpoint collapse!
-      const wShInboard = 1 - smoothstep(0.01, 0.09, Math.abs(vx) - shSpanX * 0.78);
-      const wSh = (1 - smoothstep(0.0, 0.32, dUp.t)) * wShInboard * 0.38 * (1 - wForePhase);
-      // Smooth 50/50 Forearm/Hand match at pHa (aligns seamlessly with Hand SkinnedMesh wrist!)
-      const wHa = smoothstep(0.76, 1.0, dLo.t) * 0.5 * wForePhase;
+      // full rounded shoulder volume without collapse or sharp armpit pinch
+      const wShInboard = 1 - smoothstep(0.01, 0.105, Math.abs(vx) - shSpanX * 0.78);
+      const wSh = (1 - smoothstep(0.0, 0.38, dUp.t)) * wShInboard * 0.42 * (1 - wForePhase);
+      // Physical wrist seam blend: reaches EXACTLY 50% Forearm / 50% Hand at pHa,
+      // matching createUnifiedHandOrganicMesh so the cuff and palm move as one unit.
+      const wristSpan = 0.056 * (0.82 + 0.18 * haS);
+      const ux2 = u2x / u2Len;
+      const uy2 = u2y / u2Len;
+      const uz2 = u2z / u2Len;
+      const sWrist = (vx - a.pHa.x) * ux2 + (vy - a.pHa.y) * uy2 + (vz - a.pHa.z) * uz2;
+      const wHa = smoothstep(-wristSpan, wristSpan, sWrist) * wForePhase;
       const wUp = Math.max(0, 1 - wForePhase - wSh);
       const wLo = Math.max(0, wForePhase - wHa);
 
@@ -748,10 +770,19 @@ export function createUnifiedBodyOrganicMesh(
       const bLen = Math.hypot(bx, by, bz) || 1;
       const sKn = ((vx - l.pKn.x) * bx + (vy - l.pKn.y) * by + (vz - l.pKn.z) * bz) / bLen;
 
-      const knBlend = 0.068 * (0.85 + 0.15 * thick);
+      const knBlend = 0.082 * (0.85 + 0.15 * thick);
       const wLowerPhase = smoothstep(-knBlend, knBlend, sKn);
-      const wHip = (1 - smoothstep(0.0, 0.34, dUp.t)) * 0.52 * (1 - wLowerPhase);
-      const wFt = smoothstep(0.76, 1.0, dLo.t) * 0.5 * wLowerPhase;
+      // Scale hip-to-thigh falloff against the live crotch depth so compact legs (chibi/stocky)
+      // still have a plush upper-hip transition without bleeding Hips past the crotch into the knee.
+      const wHip = (1 - smoothstep(0.0, 0.36, dUp.t)) * 0.52 * (1 - wLowerPhase);
+      // Physical ankle seam blend: reaches EXACTLY 50% LowerLeg / 50% Foot at pFt,
+      // matching createUnifiedFootOrganicMesh so ankle collar and shin flex together seamlessly.
+      const ankleSpan = 0.048 * (0.8 + 0.2 * ftS);
+      const ux2 = u2x / u2Len;
+      const uy2 = u2y / u2Len;
+      const uz2 = u2z / u2Len;
+      const sAnkle = (vx - l.pFt.x) * ux2 + (vy - l.pFt.y) * uy2 + (vz - l.pFt.z) * uz2;
+      const wFt = smoothstep(-ankleSpan, ankleSpan, sAnkle) * wLowerPhase;
       const wUL = Math.max(0, 1 - wLowerPhase - wHip);
       const wLL = Math.max(0, wLowerPhase - wFt);
 
@@ -766,12 +797,17 @@ export function createUnifiedBodyOrganicMesh(
     const sideIdx = a.side < 0 ? 0 : 1;
     // Smooth wide blend right across the shoulder/deltoid/armpit junction scaled to upper-arm length
     const shoulderT = smoothstep(armLowY[sideIdx], armHighY[sideIdx], vy);
-    const armBlendHalf = 0.056 + 0.058 * shoulderT;
+    const armBlendHalf = 0.068 + 0.062 * shoulderT;
     const armW = 1 - smoothstep(-armBlendHalf, armBlendHalf, dArm - dNonArm);
-    const legZone = 1 - smoothstep(pHips.y - 0.08, pHips.y + 0.05, vy);
-    // Anchor crotch midline smoothly to Hips so opposite-side thighs never tear across x = 0!
-    const legMidlineFade = smoothstep(0.018, 0.092, Math.abs(vx));
-    const legW = legZone * legMidlineFade * (1 - smoothstep(-0.058, 0.058, dLeg - dTorso));
+    // Keep leg influence strictly below the belt bottom seam (including belt-border vertices)
+    // so lifting a leg never bends, stretches, or drags the belt or jacket.
+    const legZone = 1 - smoothstep(pHips.y - 0.068, beltBotY - 0.018, vy);
+    // Smoothly anchor the crotch midline to Hips ONLY within the live crotch bowl (from crotchFloorY upward),
+    // with a wide gradual lateral ramp so there is ZERO cliff at x = 0 and ZERO Hips pinning at the knee/shin!
+    const crotchMask = smoothstep(crotchFloorY, crotchY + 0.035, vy);
+    const rawMidlineFade = smoothstep(0.012, hipHalfSpan, Math.abs(vx));
+    const legMidlineFade = 1 - (1 - rawMidlineFade) * crotchMask;
+    const legW = legZone * legMidlineFade * (1 - smoothstep(-0.068, 0.068, dLeg - dTorso));
     const nonArmW = Math.max(0, 1 - armW);
 
     // Assign continuous region ownership from initial armW so smoothing NEVER clamps blended
@@ -809,6 +845,8 @@ export function createUnifiedBodyOrganicMesh(
   const isForeOrHand = boneNames.map((n) => n.includes('Forearm') || n.includes('Hand'));
   const isArmBone = boneNames.map((n) => n.includes('Shoulder') || n.includes('UpperArm') || n.includes('Forearm') || n.includes('Hand'));
   const isLegBone = boneNames.map((n) => n.includes('UpperLeg') || n.includes('LowerLeg') || n.includes('Foot'));
+  // Strictly bound Hips smoothing above the knee across ALL 6 presets & custom proportions
+  const legHipFloorY = Math.max(avgKneeY + 0.045, crotchFloorY - 0.02);
 
   const allowedBodyBone = (v: number, b: number): boolean => {
     const vx = pos.getX(v);
@@ -820,20 +858,21 @@ export function createUnifiedBodyOrganicMesh(
     if (Math.abs(vx) <= 0.008 && bs !== 0) return false;
 
     const reg = vertRegion[v];
+    const sideIdx = vx < 0 ? 0 : 1;
     if (reg === 0) {
-      // Torso/pelvis/neck/head: never accept Forearm/Hand; only accept Shoulder/UpperArm near shoulder height
+      // Torso/pelvis/neck/head: never accept Forearm/Hand; block Arm below armpit and Leg at/above belt seam
       if (isForeOrHand[b]) return false;
-      const sideIdx = vx < 0 ? 0 : 1;
       if (isArmBone[b] && vy < armLowY[sideIdx]) return false;
+      if (isLegBone[b] && vy >= beltBotY - 0.010) return false;
       return true;
     }
     if (reg === 1 || reg === 2) {
       // Continuous shoulder/armpit/upper-arm bridge: keep Chest/Spine/Shoulder/UpperArm compatible
-      // so smoothing NEVER strips a vertex's own blended weights into a 0%/100% cliff!
+      // so smoothing NEVER strips a vertex's own blended weights into a 0%/100% cliff,
+      // while strictly preventing Forearm/Hand weights from bleeding onto torso-shared vertices.
       if (isLegBone[b]) return false;
       if (b === iHips) return false;
-      const sideIdx = reg === 1 ? 0 : 1;
-      if (isForeOrHand[b] && vy > armForeGuardY[sideIdx]) return false;
+      if (isForeOrHand[b]) return false;
       return true;
     }
     if (reg === 3 || reg === 4) {
@@ -841,11 +880,14 @@ export function createUnifiedBodyOrganicMesh(
       if (!isArmBone[b]) return false;
       return bs === (reg === 3 ? -1 : 1);
     }
-    // reg 5 (Right Leg at -X) or 6 (Left Leg at +X): strictly Hips + same-side leg bones (+ Spine near hip rim)
-    return b === iHips || (isLegBone[b] && bs === (reg === 5 ? -1 : 1)) || (isCoreBone[b] && vy > pHips.y - 0.08);
+    // reg 5 (Right Leg at -X) or 6 (Left Leg at +X): same-side leg bones, plus Hips strictly in the
+    // upper-thigh/pelvis transition (NEVER bleeding down to knee/shin), plus Spine near hip rim only.
+    if (isLegBone[b]) return bs === (reg === 5 ? -1 : 1);
+    if (b === iHips) return vy >= legHipFloorY;
+    return isCoreBone[b] && b === iSpine && vy > pHips.y - 0.04;
   };
 
-  smoothMeshSkinWeights(geo, skinIndices, skinWeights, 5, 0.55, allowedBodyBone);
+  smoothMeshSkinWeights(geo, skinIndices, skinWeights, 7, 0.58, allowedBodyBone);
 
   geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(skinIndices, 4));
   geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skinWeights, 4));
@@ -962,9 +1004,9 @@ export function createUnifiedHandOrganicMesh(
   };
 
   const geo = extractSurfaceNetsMesh({
-    boundsMin: [-0.06 * s, -0.205 * s, -0.092 * s],
-    boundsMax: [0.06 * s, 0.088 * s, 0.122 * s],
-    cellSize: 0.0058 * s,
+    boundsMin: [-0.061 * s, -0.205 * s, -0.093 * s],
+    boundsMax: [0.061 * s, 0.088 * s, 0.123 * s],
+    cellSize: 0.0054 * s,
     sdf: handSDF,
     smoothIterations: 2,
     projectIterations: 2,
@@ -991,8 +1033,9 @@ export function createUnifiedHandOrganicMesh(
     const ly = pos.getY(i);
     const lz = pos.getZ(i);
 
-    // 1) Smooth wrist hinge blend (50/50 Forearm/Hand right at ly=0 to match Body wrist seam!)
-    const wFore = smoothstep(-0.012 * s, 0.032 * s, ly) * 0.5;
+    // 1) Physical wrist seam blend: EXACTLY 50% Forearm / 50% Hand at ly=0, matching Body wrist cuff
+    const wristSpan = 0.056 * (0.82 + 0.18 * s);
+    const wFore = smoothstep(-wristSpan, wristSpan, ly);
     const wPalm = 1 - wFore;
 
     // 2) C1-smooth per-finger influence weights (NO winner-takes-all Voronoi jumps across Thumb/Index web!)
@@ -1015,11 +1058,12 @@ export function createUnifiedHandOrganicMesh(
       const d2 = distToSegment(lx, ly, lz, f.mid.x, f.mid.y, f.mid.z, f.tip.x, f.tip.y, f.tip.z).dist;
 
       const dShaft = Math.min(d1, d2);
-      // Smooth radial envelope tightly hugging this finger's shaft so Thumb & Index NEVER snap across webbing
-      const outerR = f.name === 'Thumb' ? f.rBase * 2.05 : f.rBase * 1.9;
-      const innerR = f.rBase * 1.05;
+      // Tight radial envelope + knuckle-anchored axial ramp keeps webbing owned smoothly by Hand
+      // so adjacent fingers (esp. Ring <-> Pinky) never form sharp weight cliffs or webbing spikes.
+      const outerR = f.name === 'Thumb' ? f.rBase * 1.95 : f.rBase * 1.62;
+      const innerR = f.rBase * 0.96;
       const radial = 1 - smoothstep(innerR, outerR, dShaft);
-      const axial = smoothstep(-0.24, 0.28, u1Raw);
+      const axial = smoothstep(-0.08, 0.36, u1Raw);
       const fW = radial * axial;
       if (fW <= 1e-4) continue;
 
@@ -1079,7 +1123,7 @@ export function createUnifiedHandOrganicMesh(
   for (let v = 0; v < pos.count; v++) {
     const v4 = v * 4;
     let bestF = -1;
-    let bestW = 0.25;
+    let bestW = 0.38;
     for (let k = 0; k < 4; k++) {
       const owner = fingerBoneOwner[skinIndices[v4 + k]];
       if (owner >= 0 && skinWeights[v4 + k] > bestW) {
@@ -1095,7 +1139,7 @@ export function createUnifiedHandOrganicMesh(
     const vf = vertPrimaryFinger[v];
     return vf < 0 || vf === fOwner;
   };
-  smoothMeshSkinWeights(geo, skinIndices, skinWeights, 3, 0.48, allowedHandBone);
+  smoothMeshSkinWeights(geo, skinIndices, skinWeights, 4, 0.52, allowedHandBone);
 
   geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(skinIndices, 4));
   geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skinWeights, 4));
@@ -1216,7 +1260,10 @@ export function createUnifiedFootOrganicMesh(
     const ly = pos.getY(i);
     const lz = pos.getZ(i);
 
-    const wLeg = smoothstep(0.032 * s, 0.075 * s, ly) * 0.48;
+    // Physical ankle seam blend: EXACTLY 50% LowerLeg / 50% Foot at ly=0 (matches Body ankle),
+    // dropping strictly to 0% leg below -ankleSpan so the shoe sole stays crisp and rigid.
+    const ankleSpan = 0.048 * (0.8 + 0.2 * s);
+    const wLeg = smoothstep(-ankleSpan, ankleSpan, ly);
     const nw = normalizeFourWeights([
       { index: iLL, weight: wLeg },
       { index: iFt, weight: 1 - wLeg },

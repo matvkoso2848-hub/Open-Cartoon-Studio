@@ -8,6 +8,11 @@ import {
   createUnifiedHandOrganicMesh,
   FingerChainDef,
 } from './organicHumanoidBuilder';
+import {
+  DEFAULT_HYBRID_DQS_BLEND,
+  applyHybridDqsToMaterial,
+  createHybridDqsDepthMaterial,
+} from './dqsSkinning';
 
 export interface IKChainDefinition {
   id: IKChainId;
@@ -931,6 +936,13 @@ export function createRiggedSampleHumanoid(
     metalness: 0.0,
   });
 
+  // V1.1 Phase 2: Hybrid Dual Quaternion Skinning for smooth, volume-preserving joint deformation
+  // on procedural organic SkinnedMeshes (safe on shared non-skinned eyelids via #ifdef USE_SKINNING).
+  const dqsDepthMat = createHybridDqsDepthMaterial(DEFAULT_HYBRID_DQS_BLEND);
+  for (const m of [jacketMat, skinMat, pantsMat, beltMat, shoeUpperMat, shoeSoleMat]) {
+    applyHybridDqsToMaterial(m, DEFAULT_HYBRID_DQS_BLEND);
+  }
+
   const eyeballTex = createEyeballTexture();
   const eyeMat = new THREE.MeshPhysicalMaterial({
     color: '#ffffff',
@@ -1429,6 +1441,7 @@ export function createRiggedSampleHumanoid(
     }
   }
   for (const fm of footMeshes) {
+    fm.customDepthMaterial = dqsDepthMat;
     root.add(fm);
   }
 
@@ -1442,6 +1455,7 @@ export function createRiggedSampleHumanoid(
     p,
     { jacketMat, pantsMat, skinMat, beltMat },
   );
+  bodyMesh.customDepthMaterial = dqsDepthMat;
   root.add(bodyMesh);
 
   // 3) Build unified organic Hand SkinnedMeshes (wrist ↔ palm ↔ webbed knuckles ↔ 5 distinct fingers)
@@ -1457,6 +1471,7 @@ export function createRiggedSampleHumanoid(
       haS,
       skinMat,
     );
+    handMesh.customDepthMaterial = dqsDepthMat;
     root.add(handMesh);
   }
 

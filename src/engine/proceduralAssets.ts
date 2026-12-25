@@ -29,10 +29,13 @@ export function disposeObjectSubtree(root: THREE.Object3D): void {
         renderable.geometry.dispose();
       }
       const mats = Array.isArray(renderable.material)
-        ? renderable.material
+        ? [...renderable.material]
         : renderable.material
           ? [renderable.material]
           : [];
+      if (renderable.customDepthMaterial) {
+        mats.push(renderable.customDepthMaterial);
+      }
       for (const mat of mats) {
         if (seenMaterials.has(mat)) continue;
         seenMaterials.add(mat);
