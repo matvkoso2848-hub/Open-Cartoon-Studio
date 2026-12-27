@@ -239,6 +239,16 @@ export interface AnimationClipAsset {
   loop: boolean;
   isBuiltIn: boolean;
   keyframes: AnimationClipKeyframe[];
+  /** Optional exact parabolic vertical trajectory (constant negative gravity) for airborne jump phases. */
+  ballisticArc?: {
+    startFrame: number;
+    endFrame: number;
+    apexY: number;
+    /** Optional takeoff vertical offset at startFrame (linearly ramped to endY; zero 2nd derivative). */
+    startY?: number;
+    /** Optional touchdown vertical offset at endFrame. */
+    endY?: number;
+  };
 }
 
 export interface AnimationClipInstance {
@@ -283,7 +293,7 @@ export type TransformSpace = 'local' | 'world';
 
 export type CameraPreset = 'perspective' | 'front' | 'side' | 'top';
 
-export type InterpolationMode = 'linear' | 'smooth' | 'step';
+export type InterpolationMode = 'linear' | 'smooth' | 'step' | 'spline';
 
 export interface ModelMetadata {
   fileName: string;

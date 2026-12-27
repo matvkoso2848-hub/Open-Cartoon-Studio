@@ -435,6 +435,7 @@ function easeAlpha(t: number, mode: InterpolationMode): number {
     case 'step':
       return clamped < 1 ? 0 : 1;
     case 'smooth':
+    case 'spline':
       // Cubic smoothstep (zero slope at endpoints for clean cartoon ease-in / ease-out)
       return clamped * clamped * (3 - 2 * clamped);
     case 'linear':
@@ -445,9 +446,9 @@ function easeAlpha(t: number, mode: InterpolationMode): number {
 
 function lerpVec3(a: Vec3, b: Vec3, alpha: number): Vec3 {
   return {
-    x: roundNum(a.x + (b.x - a.x) * alpha, 4),
-    y: roundNum(a.y + (b.y - a.y) * alpha, 4),
-    z: roundNum(a.z + (b.z - a.z) * alpha, 4),
+    x: a.x + (b.x - a.x) * alpha,
+    y: a.y + (b.y - a.y) * alpha,
+    z: a.z + (b.z - a.z) * alpha,
   };
 }
 
@@ -459,9 +460,9 @@ function slerpEulerDegrees(a: Vec3, b: Vec3, alpha: number): Vec3 {
   _quatOut.slerpQuaternions(_quatA, _quatB, alpha);
   _eulerOut.setFromQuaternion(_quatOut, 'XYZ');
   return {
-    x: roundNum(_eulerOut.x * RAD_TO_DEG, 3),
-    y: roundNum(_eulerOut.y * RAD_TO_DEG, 3),
-    z: roundNum(_eulerOut.z * RAD_TO_DEG, 3),
+    x: _eulerOut.x * RAD_TO_DEG,
+    y: _eulerOut.y * RAD_TO_DEG,
+    z: _eulerOut.z * RAD_TO_DEG,
   };
 }
 

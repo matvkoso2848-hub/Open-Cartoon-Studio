@@ -16,7 +16,7 @@ import {
   roundNum,
 } from '../types/studio';
 import { interpolateBoneTransforms } from './animationEngine';
-import { blendFacePoses, cloneFacePose } from './facialRig';
+import { blendFacePoses, cloneFacePose, createDefaultFacePose } from './facialRig';
 
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
@@ -36,6 +36,9 @@ export interface EvaluatedClipPose {
   facePose: FacePoseData | null;
 }
 
+const _qPrev = new THREE.Quaternion();
+const _qNext = new THREE.Quaternion();
+
 function easeSmooth(t: number): number {
   const c = Math.max(0, Math.min(1, t));
   return c * c * (3 - 2 * c);
@@ -43,9 +46,9 @@ function easeSmooth(t: number): number {
 
 function lerpVec3(a: Vec3, b: Vec3, alpha: number): Vec3 {
   return {
-    x: roundNum(a.x + (b.x - a.x) * alpha, 4),
-    y: roundNum(a.y + (b.y - a.y) * alpha, 4),
-    z: roundNum(a.z + (b.z - a.z) * alpha, 4),
+    x: a.x + (b.x - a.x) * alpha,
+    y: a.y + (b.y - a.y) * alpha,
+    z: a.z + (b.z - a.z) * alpha,
   };
 }
 
@@ -57,17 +60,241 @@ function slerpEulerDeg(a: Vec3, b: Vec3, alpha: number): Vec3 {
   _qOut.slerpQuaternions(_qA, _qB, Math.max(0, Math.min(1, alpha)));
   _eOut.setFromQuaternion(_qOut, 'XYZ');
   return {
-    x: roundNum(_eOut.x * RAD_TO_DEG, 3),
-    y: roundNum(_eOut.y * RAD_TO_DEG, 3),
-    z: roundNum(_eOut.z * RAD_TO_DEG, 3),
+    x: _eOut.x * RAD_TO_DEG,
+    y: _eOut.y * RAD_TO_DEG,
+    z: _eOut.z * RAD_TO_DEG,
   };
 }
 
 function easeByMode(t: number, mode: InterpolationMode): number {
   const c = Math.max(0, Math.min(1, t));
   if (mode === 'step') return c < 1 ? 0 : 1;
-  if (mode === 'smooth') return easeSmooth(c);
+  if (mode === 'smooth' || mode === 'spline') return easeSmooth(c);
   return c;
+}
+
+/**
+ * Fritsch-Carlson monotonic cubic Hermite tangent at p0 given neighbor samples pPrev and pNext.
+ * - Guarantees C1 continuous velocity at monotone pass-through keyframes (zero hitches).
+ * - Forces slope = 0 at local extrema and flat holds (zero overshoot past joint limits or floor).
+ * - Handles uneven keyframe spacing accurately.
+ */
+function monotonicHermiteSlope(
+  pPrev: number,
+  p0: number,
+  pNext: number,
+  dtPrev: number,
+  dtNext: number,
+): number {
+  if (dtPrev <= 1e-6 || dtNext <= 1e-6) return 0;
+  const d0 = (p0 - pPrev) / dtPrev;
+  const d1 = (pNext - p0) / dtNext;
+  if (d0 * d1 <= 0) return 0;
+  // Weighted harmonic mean (Fritsch-Butland / Brodlie) for smooth uneven-span tangents
+  const w1 = 2 * dtNext + dtPrev;
+  const w2 = dtNext + 2 * dtPrev;
+  return (w1 + w2) / (w1 / d0 + w2 / d1);
+}
+
+function evalCubicHermite(
+  p0: number,
+  p1: number,
+  m0: number,
+  m1: number,
+  t: number,
+  h: number,
+): number {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const h00 = 2 * t3 - 3 * t2 + 1;
+  const h10 = t3 - 2 * t2 + t;
+  const h01 = -2 * t3 + 3 * t2;
+  const h11 = t3 - t2;
+  return h00 * p0 + h10 * h * m0 + h01 * p1 + h11 * h * m1;
+}
+
+/**
+ * Evaluates a C1-continuous monotonic cubic Hermite spline across sorted sparse key indices.
+ * Wraps neighbor indices periodically when `loop === true` and `duration > 0` so looping
+ * walk/run/idle/wave cycles maintain continuous velocity across frame N -> frame 0.
+ */
+function resolveSplineNeighbors(
+  sorted: AnimationClipKeyframe[],
+  indices: number[],
+  localFrame: number,
+  duration: number,
+  loop: boolean,
+): {
+  pos: number;
+  kPrev: AnimationClipKeyframe;
+  k0: AnimationClipKeyframe;
+  k1: AnimationClipKeyframe;
+  kNext: AnimationClipKeyframe;
+  kPrevPrev: AnimationClipKeyframe;
+  kNextNext: AnimationClipKeyframe;
+  dtPrev: number;
+  dt0: number;
+  dtNext: number;
+  t: number;
+} | null {
+  const n = indices.length;
+  if (n < 2) return null;
+
+  // Locate slot `p` in `indices` such that sorted[indices[p]].frame <= localFrame <= sorted[indices[p+1]].frame
+  let lo = 0;
+  let hi = n - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const f = sorted[indices[mid]].frame;
+    if (f === localFrame) {
+      if (mid === n - 1) return null;
+      lo = mid + 1;
+      break;
+    } else if (f < localFrame) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const p = lo - 1;
+  if (p < 0 || p >= n - 1) return null;
+
+  const k0 = sorted[indices[p]];
+  const k1 = sorted[indices[p + 1]];
+  const dt0 = Math.max(1e-5, k1.frame - k0.frame);
+  const t = Math.max(0, Math.min(1, (localFrame - k0.frame) / dt0));
+
+  // Detect duplicate start/end loop pose (e.g., walk f0 == f24) so periodic wrap skips the duplicate key
+  const hasPeriodicDup =
+    loop &&
+    n >= 3 &&
+    Math.abs(sorted[indices[0]].frame) < 1e-4 &&
+    Math.abs(sorted[indices[n - 1]].frame - duration) < 1e-4;
+
+  const getPrev = (idxPos: number): { k: AnimationClipKeyframe; dt: number } => {
+    if (idxPos > 0) {
+      const kp = sorted[indices[idxPos - 1]];
+      const kc = sorted[indices[idxPos]];
+      return { k: kp, dt: Math.max(1e-5, kc.frame - kp.frame) };
+    }
+    if (hasPeriodicDup) {
+      const kp = sorted[indices[n - 2]];
+      const kc = sorted[indices[0]];
+      return { k: kp, dt: Math.max(1e-5, duration - kp.frame + kc.frame) };
+    }
+    return { k: sorted[indices[0]], dt: 0 };
+  };
+
+  const getNext = (idxPos: number): { k: AnimationClipKeyframe; dt: number } => {
+    if (idxPos < n - 1) {
+      const kn = sorted[indices[idxPos + 1]];
+      const kc = sorted[indices[idxPos]];
+      return { k: kn, dt: Math.max(1e-5, kn.frame - kc.frame) };
+    }
+    if (hasPeriodicDup) {
+      const kn = sorted[indices[1]];
+      const kc = sorted[indices[n - 1]];
+      return { k: kn, dt: Math.max(1e-5, duration - kc.frame + kn.frame) };
+    }
+    return { k: sorted[indices[n - 1]], dt: 0 };
+  };
+
+  const prev = getPrev(p);
+  const next = getNext(p + 1);
+  return {
+    pos: p,
+    kPrev: prev.k,
+    k0,
+    k1,
+    kNext: next.k,
+    kPrevPrev: prev.k,
+    kNextNext: next.k,
+    dtPrev: prev.dt,
+    dt0,
+    dtNext: next.dt,
+    t,
+  };
+}
+
+function evalSplineVec3(
+  pPrev: Vec3,
+  p0: Vec3,
+  p1: Vec3,
+  pNext: Vec3,
+  dtPrev: number,
+  dt0: number,
+  dtNext: number,
+  t: number,
+): Vec3 {
+  const m0x = monotonicHermiteSlope(pPrev.x, p0.x, p1.x, dtPrev, dt0);
+  const m1x = monotonicHermiteSlope(p0.x, p1.x, pNext.x, dt0, dtNext);
+  const m0y = monotonicHermiteSlope(pPrev.y, p0.y, p1.y, dtPrev, dt0);
+  const m1y = monotonicHermiteSlope(p0.y, p1.y, pNext.y, dt0, dtNext);
+  const m0z = monotonicHermiteSlope(pPrev.z, p0.z, p1.z, dtPrev, dt0);
+  const m1z = monotonicHermiteSlope(p0.z, p1.z, pNext.z, dt0, dtNext);
+  return {
+    x: evalCubicHermite(p0.x, p1.x, m0x, m1x, t, dt0),
+    y: evalCubicHermite(p0.y, p1.y, m0y, m1y, t, dt0),
+    z: evalCubicHermite(p0.z, p1.z, m0z, m1z, t, dt0),
+  };
+}
+
+function negateQuatInPlace(q: THREE.Quaternion): void {
+  q.set(-q.x, -q.y, -q.z, -q.w);
+}
+
+/**
+ * Evaluates a C1-continuous, overshoot-free monotonic Hermite spline directly on S^3
+ * using hemisphere-aligned quaternions (eliminates Euler round-trip quantization & gimbal jitter).
+ */
+function evalSplineEulerDeg(
+  rPrev: Vec3,
+  r0: Vec3,
+  r1: Vec3,
+  rNext: Vec3,
+  dtPrev: number,
+  dt0: number,
+  dtNext: number,
+  t: number,
+): Vec3 {
+  _eA.set(rPrev.x * DEG_TO_RAD, rPrev.y * DEG_TO_RAD, rPrev.z * DEG_TO_RAD, 'XYZ');
+  _qPrev.setFromEuler(_eA);
+  _eA.set(r0.x * DEG_TO_RAD, r0.y * DEG_TO_RAD, r0.z * DEG_TO_RAD, 'XYZ');
+  _qA.setFromEuler(_eA);
+  _eB.set(r1.x * DEG_TO_RAD, r1.y * DEG_TO_RAD, r1.z * DEG_TO_RAD, 'XYZ');
+  _qB.setFromEuler(_eB);
+  _eA.set(rNext.x * DEG_TO_RAD, rNext.y * DEG_TO_RAD, rNext.z * DEG_TO_RAD, 'XYZ');
+  _qNext.setFromEuler(_eA);
+
+  // Align all four quaternions to the same S^3 hemisphere for shortest-arc continuity
+  if (_qPrev.dot(_qA) < 0) negateQuatInPlace(_qPrev);
+  if (_qA.dot(_qB) < 0) negateQuatInPlace(_qB);
+  if (_qB.dot(_qNext) < 0) negateQuatInPlace(_qNext);
+
+  const m0x = monotonicHermiteSlope(_qPrev.x, _qA.x, _qB.x, dtPrev, dt0);
+  const m1x = monotonicHermiteSlope(_qA.x, _qB.x, _qNext.x, dt0, dtNext);
+  const m0y = monotonicHermiteSlope(_qPrev.y, _qA.y, _qB.y, dtPrev, dt0);
+  const m1y = monotonicHermiteSlope(_qA.y, _qB.y, _qNext.y, dt0, dtNext);
+  const m0z = monotonicHermiteSlope(_qPrev.z, _qA.z, _qB.z, dtPrev, dt0);
+  const m1z = monotonicHermiteSlope(_qA.z, _qB.z, _qNext.z, dt0, dtNext);
+  const m0w = monotonicHermiteSlope(_qPrev.w, _qA.w, _qB.w, dtPrev, dt0);
+  const m1w = monotonicHermiteSlope(_qA.w, _qB.w, _qNext.w, dt0, dtNext);
+
+  _qOut
+    .set(
+      evalCubicHermite(_qA.x, _qB.x, m0x, m1x, t, dt0),
+      evalCubicHermite(_qA.y, _qB.y, m0y, m1y, t, dt0),
+      evalCubicHermite(_qA.z, _qB.z, m0z, m1z, t, dt0),
+      evalCubicHermite(_qA.w, _qB.w, m0w, m1w, t, dt0),
+    )
+    .normalize();
+
+  _eOut.setFromQuaternion(_qOut, 'XYZ');
+  return {
+    x: _eOut.x * RAD_TO_DEG,
+    y: _eOut.y * RAD_TO_DEG,
+    z: _eOut.z * RAD_TO_DEG,
+  };
 }
 
 interface CachedClipData {
@@ -381,6 +608,43 @@ export function evaluateClipAtLocalFrame(
       const k1 = sorted[next];
       const span = Math.max(1e-5, k1.frame - k0.frame);
       const t = (localFrame - k0.frame) / span;
+      if (k0.interpolation === 'spline') {
+        const nb = resolveSplineNeighbors(sorted, boneKeyIndices[b], localFrame, duration, loop);
+        if (nb) {
+          const bPrev = nb.kPrev.bonePoses![boneName];
+          const b0 = nb.k0.bonePoses![boneName];
+          const b1 = nb.k1.bonePoses![boneName];
+          const bNext = nb.kNext.bonePoses![boneName];
+          const out: BoneTransformData = {
+            rotation: evalSplineEulerDeg(
+              bPrev.rotation,
+              b0.rotation,
+              b1.rotation,
+              bNext.rotation,
+              nb.dtPrev,
+              nb.dt0,
+              nb.dtNext,
+              nb.t,
+            ),
+          };
+          if (b0.position && b1.position) {
+            out.position = evalSplineVec3(
+              bPrev.position ?? b0.position,
+              b0.position,
+              b1.position,
+              bNext.position ?? b1.position,
+              nb.dtPrev,
+              nb.dt0,
+              nb.dtNext,
+              nb.t,
+            );
+          } else if (b0.position) {
+            out.position = { ...b0.position };
+          }
+          bonePoses[boneName] = out;
+          continue;
+        }
+      }
       bonePoses[boneName] = interpolateBoneTransforms(
         k0.bonePoses![boneName],
         k1.bonePoses![boneName],
@@ -404,9 +668,37 @@ export function evaluateClipAtLocalFrame(
       const k0 = sorted[prev];
       const k1 = sorted[next];
       const span = Math.max(1e-5, k1.frame - k0.frame);
-      const alpha = easeByMode((localFrame - k0.frame) / span, k0.interpolation);
-      rootOffsetPos = lerpVec3(k0.rootOffset!.position!, k1.rootOffset!.position!, alpha);
+      if (k0.interpolation === 'spline') {
+        const nb = resolveSplineNeighbors(sorted, cache.rootPosIndices, localFrame, duration, loop);
+        if (nb) {
+          rootOffsetPos = evalSplineVec3(
+            nb.kPrev.rootOffset!.position!,
+            nb.k0.rootOffset!.position!,
+            nb.k1.rootOffset!.position!,
+            nb.kNext.rootOffset!.position!,
+            nb.dtPrev,
+            nb.dt0,
+            nb.dtNext,
+            nb.t,
+          );
+        } else {
+          const alpha = easeByMode((localFrame - k0.frame) / span, k0.interpolation);
+          rootOffsetPos = lerpVec3(k0.rootOffset!.position!, k1.rootOffset!.position!, alpha);
+        }
+      } else {
+        const alpha = easeByMode((localFrame - k0.frame) / span, k0.interpolation);
+        rootOffsetPos = lerpVec3(k0.rootOffset!.position!, k1.rootOffset!.position!, alpha);
+      }
     }
+  }
+
+  // Exact constant-gravity parabola during airborne ballisticArc [startFrame, endFrame]
+  const arc = clip.ballisticArc;
+  if (arc && localFrame >= arc.startFrame && localFrame <= arc.endFrame && arc.endFrame > arc.startFrame) {
+    const s = (localFrame - arc.startFrame) / (arc.endFrame - arc.startFrame);
+    const baseY = (arc.startY ?? 0) * (1 - s) + (arc.endY ?? 0) * s;
+    const u = 2 * s - 1;
+    rootOffsetPos.y = baseY + arc.apexY * (1 - u * u);
   }
 
   let rootOffsetRot: Vec3;
@@ -422,9 +714,43 @@ export function evaluateClipAtLocalFrame(
     } else {
       const k0 = sorted[prev];
       const k1 = sorted[next];
+      const r0 = k0.rootOffset!.rotation!;
+      const r1 = k1.rootOffset!.rotation!;
+      const isWideYaw =
+        Math.abs(r0.y) > 85 || Math.abs(r1.y) > 85 || Math.abs(r1.y - r0.y) > 90;
       const span = Math.max(1e-5, k1.frame - k0.frame);
-      const alpha = easeByMode((localFrame - k0.frame) / span, k0.interpolation);
-      rootOffsetRot = slerpEulerDeg(k0.rootOffset!.rotation!, k1.rootOffset!.rotation!, alpha);
+      if (k0.interpolation === 'spline') {
+        const nb = resolveSplineNeighbors(sorted, cache.rootRotIndices, localFrame, duration, loop);
+        if (nb) {
+          rootOffsetRot = isWideYaw
+            ? evalSplineVec3(
+                nb.kPrev.rootOffset!.rotation!,
+                nb.k0.rootOffset!.rotation!,
+                nb.k1.rootOffset!.rotation!,
+                nb.kNext.rootOffset!.rotation!,
+                nb.dtPrev,
+                nb.dt0,
+                nb.dtNext,
+                nb.t,
+              )
+            : evalSplineEulerDeg(
+                nb.kPrev.rootOffset!.rotation!,
+                nb.k0.rootOffset!.rotation!,
+                nb.k1.rootOffset!.rotation!,
+                nb.kNext.rootOffset!.rotation!,
+                nb.dtPrev,
+                nb.dt0,
+                nb.dtNext,
+                nb.t,
+              );
+        } else {
+          const alpha = easeByMode((localFrame - k0.frame) / span, k0.interpolation);
+          rootOffsetRot = isWideYaw ? lerpVec3(r0, r1, alpha) : slerpEulerDeg(r0, r1, alpha);
+        }
+      } else {
+        const alpha = easeByMode((localFrame - k0.frame) / span, k0.interpolation);
+        rootOffsetRot = isWideYaw ? lerpVec3(r0, r1, alpha) : slerpEulerDeg(r0, r1, alpha);
+      }
     }
   }
 
@@ -499,12 +825,56 @@ export function computeLayerWeightAtFrame(
 /**
  * Blends two evaluated poses with shortest-path quaternion slerp for smooth A↔B transitions.
  */
+const REST_BONE_POSE: Readonly<BoneTransformData> = Object.freeze({
+  rotation: Object.freeze({ x: 0, y: 0, z: 0 }),
+});
+
+function blendBoneTowardRest(
+  pose: BoneTransformData,
+  weightToPose: number,
+): BoneTransformData {
+  const neutral: BoneTransformData = {
+    position: pose.position ? { x: 0, y: 0, z: 0 } : undefined,
+    rotation: REST_BONE_POSE.rotation,
+  };
+  return interpolateBoneTransforms(neutral, pose, weightToPose, 'linear');
+}
+
 export function blendTwoEvaluatedPoses(
   a: EvaluatedClipPose,
   b: EvaluatedClipPose,
   alpha: number,
 ): EvaluatedClipPose {
   const t = Math.max(0, Math.min(1, alpha));
+  if (t <= 1e-6) {
+    const bonePoses: Record<string, BoneTransformData> = {};
+    for (const k in a.bonePoses) {
+      if (Object.prototype.hasOwnProperty.call(a.bonePoses, k)) {
+        bonePoses[k] = a.bonePoses[k];
+      }
+    }
+    return {
+      bonePoses,
+      rootOffsetPos: { ...a.rootOffsetPos },
+      rootOffsetRot: { ...a.rootOffsetRot },
+      facePose: a.facePose ? cloneFacePose(a.facePose) : null,
+    };
+  }
+  if (t >= 1 - 1e-6) {
+    const bonePoses: Record<string, BoneTransformData> = {};
+    for (const k in b.bonePoses) {
+      if (Object.prototype.hasOwnProperty.call(b.bonePoses, k)) {
+        bonePoses[k] = b.bonePoses[k];
+      }
+    }
+    return {
+      bonePoses,
+      rootOffsetPos: { ...b.rootOffsetPos },
+      rootOffsetRot: { ...b.rootOffsetRot },
+      facePose: b.facePose ? cloneFacePose(b.facePose) : null,
+    };
+  }
+
   const bonePoses: Record<string, BoneTransformData> = {};
   const bonesA = a.bonePoses;
   const bonesB = b.bonePoses;
@@ -513,12 +883,16 @@ export function blendTwoEvaluatedPoses(
     if (!Object.prototype.hasOwnProperty.call(bonesA, boneName)) continue;
     const pA = bonesA[boneName];
     const pB = bonesB[boneName];
-    bonePoses[boneName] = pB ? interpolateBoneTransforms(pA, pB, t, 'linear') : pA;
+    // If B omits a bone that A drives, smoothly release it toward neutral rest instead of snapping at exit.
+    bonePoses[boneName] = pB
+      ? interpolateBoneTransforms(pA, pB, t, 'linear')
+      : blendBoneTowardRest(pA, 1 - t);
   }
   for (const boneName in bonesB) {
     if (!Object.prototype.hasOwnProperty.call(bonesB, boneName)) continue;
     if (!(boneName in bonesA)) {
-      bonePoses[boneName] = bonesB[boneName];
+      // If A omits a bone that B drives, smoothly fade it in from neutral rest instead of snapping at entry.
+      bonePoses[boneName] = blendBoneTowardRest(bonesB[boneName], t);
     }
   }
 
@@ -529,9 +903,9 @@ export function blendTwoEvaluatedPoses(
   if (a.facePose && b.facePose) {
     facePose = blendFacePoses(a.facePose, b.facePose, t);
   } else if (a.facePose) {
-    facePose = cloneFacePose(a.facePose);
+    facePose = blendFacePoses(a.facePose, createDefaultFacePose(), t);
   } else if (b.facePose) {
-    facePose = cloneFacePose(b.facePose);
+    facePose = blendFacePoses(createDefaultFacePose(), b.facePose, t);
   }
 
   return { bonePoses, rootOffsetPos, rootOffsetRot, facePose };
@@ -631,9 +1005,11 @@ export function evaluateBlendPreview(
   normalizedProgress: number,
   blendWeight: number,
 ): EvaluatedClipPose {
-  const p = Math.max(0, Math.min(1, normalizedProgress));
-  const poseA = evaluateClipAtLocalFrame(clipA, p * clipA.durationFrames, true);
-  const poseB = evaluateClipAtLocalFrame(clipB, p * clipB.durationFrames, true);
+  const p = Math.max(0, Math.min(1, Number.isFinite(normalizedProgress) ? normalizedProgress : 0));
+  const durA = Math.max(0, clipA.durationFrames);
+  const durB = Math.max(0, clipB.durationFrames);
+  const poseA = evaluateClipAtLocalFrame(clipA, p * durA, clipA.loop);
+  const poseB = evaluateClipAtLocalFrame(clipB, p * durB, clipB.loop);
   return blendTwoEvaluatedPoses(poseA, poseB, blendWeight);
 }
 

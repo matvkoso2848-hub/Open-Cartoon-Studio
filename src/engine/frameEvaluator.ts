@@ -47,6 +47,10 @@ import {
 } from './facialRig';
 import { solveChainOnRig } from './ikSolver';
 import { InspectedRig } from './rigInspector';
+import {
+  DEFAULT_CHARACTER_PROPORTIONS,
+  sanitizeCharacterProportions,
+} from './characterProportions';
 
 const DEG_TO_RAD = Math.PI / 180;
 
@@ -73,6 +77,8 @@ export interface EvaluatedObjectFrame {
   bonePoses: Record<string, BoneTransformData> | null;
   facePose: FacePoseData | null;
   morphWeights: Record<string, number> | null;
+  /** True floor/placement Y before adding animated clip rootOffset.position.y. */
+  baseGroundY?: number;
 }
 
 export interface EvaluatedSceneFrame {
@@ -217,6 +223,7 @@ export function evaluateObjectAtFrame(
   const activeTrack = track?.muted ? undefined : track;
 
   const baseT = evaluateTrackAtFrame(activeTrack, frame) ?? obj.transform;
+  const baseGroundY = baseT.position.y;
   const nextT = cloneTransform(baseT);
 
   // Live A<->B blend preview applies strictly to procedural humanoids (never imported GLTF rigs)
@@ -225,17 +232,30 @@ export function evaluateObjectAtFrame(
     const clipA = allClips.find((c) => c.id === blendPreview.clipA);
     const clipB = allClips.find((c) => c.id === blendPreview.clipB);
     if (clipA && clipB) {
-      const norm = ((frame % 48) + 48) % 48 / 48;
-      clipEval = evaluateBlendPreview(clipA, clipB, norm, blendPreview.weight);
+      const w = Math.max(0, Math.min(1, blendPreview.weight));
+      const cycleDur = Math.max(
+        1,
+        Math.max(1, clipA.durationFrames) * (1 - w) +
+          Math.max(1, clipB.durationFrames) * w,
+      );
+      const norm = (((frame % cycleDur) + cycleDur) % cycleDur) / cycleDur;
+      clipEval = evaluateBlendPreview(clipA, clipB, norm, w);
     }
   } else if (obj.clipLayers && obj.clipLayers.length > 0) {
     clipEval = evaluateClipLayersAtFrame(obj.clipLayers, allClips, frame, timelineDuration);
   }
 
   if (clipEval) {
-    nextT.position.x += clipEval.rootOffsetPos.x;
-    nextT.position.y += clipEval.rootOffsetPos.y;
-    nextT.position.z += clipEval.rootOffsetPos.z;
+    // Scale clip root offsets by procedural humanoid leg length so all 6 body
+    // proportions share consistent foot grounding and stride clearance.
+    let offsetScale = 1;
+    if (obj.kind === 'humanoid') {
+      const props = sanitizeCharacterProportions(obj.proportions) ?? DEFAULT_CHARACTER_PROPORTIONS;
+      offsetScale = Math.max(0.6, Math.min(1.5, props.legLength * props.bodyHeight));
+    }
+    nextT.position.x += clipEval.rootOffsetPos.x * offsetScale;
+    nextT.position.y += clipEval.rootOffsetPos.y * offsetScale;
+    nextT.position.z += clipEval.rootOffsetPos.z * offsetScale;
     nextT.rotation.x += clipEval.rootOffsetRot.x;
     nextT.rotation.y += clipEval.rootOffsetRot.y;
     nextT.rotation.z += clipEval.rootOffsetRot.z;
@@ -274,6 +294,7 @@ export function evaluateObjectAtFrame(
     bonePoses,
     facePose,
     morphWeights,
+    baseGroundY,
   };
 }
 
@@ -372,6 +393,13 @@ function hashClipAsset(h: number, clip: AnimationClipAsset | undefined): number 
   let out = hashStr(h, clip.id);
   out = hashInt(out, clip.durationFrames);
   out = hashBool(out, clip.loop);
+  if (clip.ballisticArc) {
+    out = hashInt(out, clip.ballisticArc.startFrame);
+    out = hashInt(out, clip.ballisticArc.endFrame);
+    out = hashInt(out, clip.ballisticArc.apexY);
+    out = hashInt(out, clip.ballisticArc.startY ?? 0);
+    out = hashInt(out, clip.ballisticArc.endY ?? 0);
+  }
   out = hashInt(out, clip.keyframes.length);
   for (let i = 0; i < clip.keyframes.length; i++) {
     const kf = clip.keyframes[i];
@@ -782,7 +810,13 @@ export function evaluateProceduralCharacterPose(
       // Direct gizmo/slider drag: skip lateral balance shifts and keep dynamics gently damped
       applyRootTransform(root, targetEval.transform);
       const poseSource = applyAuthoredLayersToRig(root, rig, obj, targetEval.bonePoses);
-      const groundY = options.groundY ?? targetEval.transform.position.y;
+      const resolveBaseGroundY = (sampleFrame: number, sample?: EvaluatedObjectFrame): number => {
+        if (options.groundY !== undefined) return options.groundY;
+        if (sample?.baseGroundY !== undefined) return sample.baseGroundY;
+        const activeTrack = track?.muted ? undefined : track;
+        return (evaluateTrackAtFrame(activeTrack, sampleFrame) ?? obj.transform).position.y;
+      };
+      const groundY = resolveBaseGroundY(options.frame, targetEval);
       applyBalanceAndGrounding(root, rig, secondaryProfile, resolved, secondaryState, 0.0, groundY);
       solveSecondaryMotionAtTime(
         root,
@@ -901,6 +935,10 @@ export function evaluateProceduralCharacterPose(
         );
         applyRootTransform(root, sampleEval.transform);
         applyAuthoredLayersToRig(root, rig, obj, sampleEval.bonePoses);
+        const sampleGroundY =
+          options.groundY !== undefined
+            ? options.groundY
+            : (sampleEval.baseGroundY ?? obj.transform.position.y);
         applyBalanceAndGrounding(
           root,
           rig,
@@ -908,7 +946,7 @@ export function evaluateProceduralCharacterPose(
           resolved,
           secondaryState,
           1.0,
-          sampleEval.transform.position.y,
+          sampleGroundY,
         );
         solveSecondaryMotionAtTime(root, rig, secondaryProfile, resolved, secondaryState, {
           timeSec: latticeT,
@@ -933,7 +971,13 @@ export function evaluateProceduralCharacterPose(
     // Now render the exact requested frame with the deterministic lattice spring offsets
     applyRootTransform(root, targetEval.transform);
     const poseSource = applyAuthoredLayersToRig(root, rig, obj, targetEval.bonePoses);
-    const groundY = options.groundY ?? targetEval.transform.position.y;
+    const groundY =
+      options.groundY !== undefined
+        ? options.groundY
+        : targetEval.baseGroundY !== undefined
+          ? targetEval.baseGroundY
+          : (evaluateTrackAtFrame(track?.muted ? undefined : track, options.frame) ?? obj.transform)
+              .position.y;
     applyBalanceAndGrounding(root, rig, secondaryProfile, resolved, secondaryState, 1.0, groundY);
     applySecondaryMotionOffsets(root, rig, secondaryState);
 

@@ -130,7 +130,8 @@ export function buildHandGesturePoses(
     // Anatomical Left is at +X; palm faces -X (curl around -Z brings (0,-1,0) -> (-1,0,0) inward).
     // Anatomical Right is at -X; palm faces +X (curl around +Z brings (0,-1,0) -> (+1,0,0) inward).
     const curlSign = side === 'Left' ? -1 : 1;
-    const spreadSign = side === 'Left' ? -1 : 1;
+    // Verified symmetric on procedural rig: both Left and Right hands place Index toward +Z and Pinky toward -Z.
+    const thumbSpreadSign = side === 'Left' ? -1 : 1;
 
     for (const finger of FINGER_NAMES) {
       const [c1, c2] = preset.fingers[finger];
@@ -140,7 +141,7 @@ export function buildHandGesturePoses(
         out[`${side}${finger}1`] = {
           rotation: {
             x: c1 * 0.65,
-            y: spreadSign * (sp * 0.5 + 8),
+            y: thumbSpreadSign * (sp * 0.5 + 8),
             z: curlSign * c1 * 0.55,
           },
         };

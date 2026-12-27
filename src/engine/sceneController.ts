@@ -945,7 +945,7 @@ export class SceneController {
         resolved,
         entry.secondaryState,
         isDirect ? 0.0 : 1.0,
-        entry.root.position.y,
+        entry.data.transform.position.y,
       );
 
       // Step 4B: Stage B gravity, inertia & hierarchical secondary springs
