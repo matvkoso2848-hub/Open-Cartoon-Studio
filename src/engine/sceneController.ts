@@ -23,6 +23,7 @@ import {
   roundNum,
 } from '../types/studio';
 import {
+  applyHumanoidAppearance,
   applyObjectTint,
   createContactShadowTexture,
   createPrimitiveProp,
@@ -42,6 +43,7 @@ import {
   inspectSkeleton,
 } from './rigInspector';
 import { areProportionsEqual } from './characterProportions';
+import { areAppearancesEqual } from './characterAppearance';
 import {
   ArmClearanceReport,
   diagnoseArmTorsoClearance,
@@ -1420,6 +1422,7 @@ export class SceneController {
         const prevMorphs = existing.data.morphWeights;
         const prevGaze = existing.data.gazeTarget;
         const prevProportions = existing.data.proportions;
+        const prevAppearance = existing.data.appearance;
         const prevPhysics = existing.data.physicsConfig;
         const prevSecondary = existing.data.secondaryMotionConfig;
 
@@ -1458,6 +1461,7 @@ export class SceneController {
             objData.id,
             objData.color,
             objData.proportions,
+            objData.appearance,
           );
           this.mountEntry(objData, rebuiltRoot, []);
           const mounted = this.entries.get(objData.id);
@@ -1491,7 +1495,14 @@ export class SceneController {
         if (prevVisible !== objData.visible && this.selectedId === objData.id) {
           this.attachGizmo(existing);
         }
-        if (prevColor !== objData.color && objData.kind !== 'gltf') {
+        if (objData.kind === 'humanoid') {
+          if (
+            prevColor !== objData.color ||
+            !areAppearancesEqual(prevAppearance, objData.appearance)
+          ) {
+            applyHumanoidAppearance(existing.root, objData.appearance, objData.color);
+          }
+        } else if (prevColor !== objData.color && objData.kind !== 'gltf') {
           applyObjectTint(existing.root, objData.color);
         }
         if (
@@ -1606,7 +1617,12 @@ export class SceneController {
 
       const root =
         objData.kind === 'humanoid'
-          ? createSampleHumanoid(objData.id, objData.color, objData.proportions)
+          ? createSampleHumanoid(
+              objData.id,
+              objData.color,
+              objData.proportions,
+              objData.appearance,
+            )
           : createPrimitiveProp(objData.id, objData.kind, objData.color);
 
       this.mountEntry(objData, root, []);

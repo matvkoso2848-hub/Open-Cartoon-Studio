@@ -23,6 +23,7 @@ import {
   Vec3,
 } from '../types/studio';
 import { countTotalKeyframes } from '../engine/animationEngine';
+import { sanitizeCharacterAppearance } from '../engine/characterAppearance';
 import { sanitizeCharacterProportions } from '../engine/characterProportions';
 import { PHONEME_ORDER, sanitizeFacePose } from '../engine/facialRig';
 import { resolveSecondaryMotionSettings } from '../engine/secondaryMotion';
@@ -727,6 +728,11 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
     const faceSettings = sanitizeFaceSettings(o.faceSettings);
     const phonemeTrack = sanitizePhonemeTrack(o.phonemeTrack);
     const proportions = kind === 'humanoid' ? sanitizeCharacterProportions(o.proportions) : undefined;
+    const rawColor =
+      typeof o.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(o.color) ? o.color : '#5a7fa6';
+    const appearance =
+      kind === 'humanoid' ? sanitizeCharacterAppearance(o.appearance, rawColor) : undefined;
+    const safeColor = appearance ? appearance.jacketColor : rawColor;
     const physicsConfig =
       kind === 'humanoid' && o.physicsConfig && typeof o.physicsConfig === 'object'
         ? sanitizePhysicsConfig(o.physicsConfig)
@@ -743,7 +749,7 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
       visible: typeof o.visible === 'boolean' ? o.visible : true,
       locked: Boolean(o.locked),
       transform: sanitizeTransform(o.transform),
-      color: typeof o.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(o.color) ? o.color : '#5a7fa6',
+      color: safeColor,
       assetId: typeof o.assetId === 'string' && o.assetId ? o.assetId : undefined,
       modelMeta: o.modelMeta && typeof o.modelMeta === 'object' ? o.modelMeta : undefined,
       activeClipName: typeof o.activeClipName === 'string' ? o.activeClipName : null,
@@ -765,6 +771,7 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
       ...(faceSettings ? { faceSettings } : {}),
       ...(phonemeTrack ? { phonemeTrack } : {}),
       ...(proportions ? { proportions } : {}),
+      ...(appearance ? { appearance } : {}),
       ...(physicsConfig ? { physicsConfig } : {}),
       ...(secondaryMotionConfig ? { secondaryMotionConfig } : {}),
     });

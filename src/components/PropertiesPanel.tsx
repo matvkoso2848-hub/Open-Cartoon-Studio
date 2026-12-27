@@ -16,6 +16,7 @@ import {
   AnimationClipInstance,
   AnimationTrack,
   BoneTransformData,
+  CharacterAppearance,
   CharacterPhysicsSettings,
   SecondaryMotionSettings,
   CharacterProportions,
@@ -45,6 +46,7 @@ import {
 import { RigPanel } from './RigPanel';
 import { FacePanel } from './FacePanel';
 import { AnimationPanel, type ClipAddMode } from './AnimationPanel';
+import { AppearanceSection } from './AppearanceSection';
 
 interface PropertiesPanelProps {
   selectedObject: SceneObjectData | null;
@@ -57,6 +59,11 @@ interface PropertiesPanelProps {
   onUpdateTransform: (id: string, transform: TransformData) => void;
   onResetTransform: (id: string) => void;
   onUpdateColor: (id: string, color: string) => void;
+  onUpdateAppearance?: (
+    id: string,
+    appearance: CharacterAppearance,
+    options?: { label?: string; coalesceKey?: string },
+  ) => void;
   onUpdateProportions?: (id: string, proportions: CharacterProportions) => void;
   onDeleteObject: (id: string) => void;
   onAddKeyframe: () => void;
@@ -284,6 +291,7 @@ export function PropertiesPanel({
   onUpdateTransform,
   onResetTransform,
   onUpdateColor,
+  onUpdateAppearance,
   onUpdateProportions,
   onDeleteObject,
   onAddKeyframe,
@@ -672,36 +680,47 @@ export function PropertiesPanel({
           </div>
         </section>
 
-        {/* Appearance (for procedural characters & shapes) */}
-        {selectedObject.kind !== 'gltf' && (
-          <section className="border-b border-[#2c313d] p-3">
-            <h3 className="mb-2 text-xs font-semibold text-[#d7dce5]">Base Color</h3>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {COLOR_SWATCHES.map((swatch) => {
-                const active = selectedObject.color.toLowerCase() === swatch.toLowerCase();
-                return (
-                  <button
-                    key={swatch}
-                    type="button"
-                    onClick={() => onUpdateColor(selectedObject.id, swatch)}
-                    aria-label={`Set color ${swatch}`}
-                    className={`h-6 w-6 rounded border transition-transform hover:scale-105 ${
-                      active ? 'border-white ring-1 ring-amber-400' : 'border-[#3a4152]'
-                    }`}
-                    style={{ backgroundColor: swatch }}
-                  />
-                );
-              })}
-              <input
-                type="color"
-                aria-label="Custom color"
-                value={selectedObject.color}
-                onChange={(e) => onUpdateColor(selectedObject.id, e.target.value)}
-                className="h-6 w-8 cursor-pointer rounded border border-[#3a4152] bg-transparent p-0"
-              />
-            </div>
-          </section>
+        {/* Appearance (V1.2 Phase 1 collapsible 10-colour inspector for procedural humanoids) */}
+        {selectedObject.kind === 'humanoid' && onUpdateAppearance && (
+          <AppearanceSection
+            objectId={selectedObject.id}
+            appearance={selectedObject.appearance}
+            fallbackJacketColor={selectedObject.color}
+            onUpdateAppearance={onUpdateAppearance}
+          />
         )}
+
+        {/* Base Color (for primitive shapes, or humanoid fallback if appearance handler omitted) */}
+        {selectedObject.kind !== 'gltf' &&
+          !(selectedObject.kind === 'humanoid' && onUpdateAppearance) && (
+            <section className="border-b border-[#2c313d] p-3">
+              <h3 className="mb-2 text-xs font-semibold text-[#d7dce5]">Base Color</h3>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {COLOR_SWATCHES.map((swatch) => {
+                  const active = selectedObject.color.toLowerCase() === swatch.toLowerCase();
+                  return (
+                    <button
+                      key={swatch}
+                      type="button"
+                      onClick={() => onUpdateColor(selectedObject.id, swatch)}
+                      aria-label={`Set color ${swatch}`}
+                      className={`h-6 w-6 rounded border transition-transform hover:scale-105 ${
+                        active ? 'border-white ring-1 ring-amber-400' : 'border-[#3a4152]'
+                      }`}
+                      style={{ backgroundColor: swatch }}
+                    />
+                  );
+                })}
+                <input
+                  type="color"
+                  aria-label="Custom color"
+                  value={selectedObject.color}
+                  onChange={(e) => onUpdateColor(selectedObject.id, e.target.value)}
+                  className="h-6 w-8 cursor-pointer rounded border border-[#3a4152] bg-transparent p-0"
+                />
+              </div>
+            </section>
+          )}
 
         {/* Character Body Proportions (V0.5 procedural humanoids) */}
         {selectedObject.kind === 'humanoid' && onUpdateProportions && (() => {

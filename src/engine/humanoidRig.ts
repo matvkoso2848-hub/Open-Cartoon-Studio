@@ -1,6 +1,12 @@
 import * as THREE from 'three';
-import { CharacterProportions, IKChainId, Vec3 } from '../types/studio';
+import { CharacterAppearance, CharacterProportions, IKChainId, Vec3 } from '../types/studio';
 import { cloneCharacterProportions } from './characterProportions';
+import {
+  DEFAULT_CHARACTER_APPEARANCE,
+  hexToRgbBytes,
+  resolveCharacterAppearance,
+  sanitizeHexColor,
+} from './characterAppearance';
 import {
   createOrganicSculptedHeadGeometry,
   createUnifiedBodyOrganicMesh,
@@ -175,16 +181,55 @@ const UPPER_LID_REST_ROT_X = -0.58;
 const LOWER_LID_REST_ROT_X = 0.52;
 
 
+const EYEBALL_TEX_WIDTH = 512;
+const EYEBALL_TEX_HEIGHT = 256;
+
+export interface HumanoidMaterialRefs {
+  skinMat: THREE.MeshStandardMaterial;
+  headSkinMat: THREE.MeshStandardMaterial;
+  hairMat: THREE.MeshStandardMaterial;
+  eyebrowMat: THREE.MeshStandardMaterial;
+  eyeMat: THREE.MeshPhysicalMaterial;
+  eyeballTexture: THREE.DataTexture;
+  lipMat: THREE.MeshStandardMaterial;
+  jacketMat: THREE.MeshStandardMaterial;
+  pantsMat: THREE.MeshStandardMaterial;
+  beltMat: THREE.MeshStandardMaterial;
+  shoeUpperMat: THREE.MeshStandardMaterial;
+  shoeSoleMat: THREE.MeshStandardMaterial;
+}
+
 /**
- * Generates a high-resolution spherical cartoon eyeball texture (512×256) with
- * exact angular-distance drawing centered at (u=0.5, v=0.5) so iris, limbal ring,
- * pupil, and dual catchlights stay crisp & perfectly circular with zero z-fighting.
- * Mount on a SphereGeometry rotated `rotation.y = -Math.PI / 2` so +X faces +Z.
+ * Paints the 512×256 spherical cartoon eyeball RGBA buffer for the given iris hex colour.
+ * Preserves sclera, limbal ring, radial iris fibers, lower bounce glow, upper shadow,
+ * pupil halo, crisp dark pupil, and dual white specular catchlights.
+ * When `irisHex` matches the default `#2284ba`, outputs the exact pre-V1.2 RGB pixels.
  */
-function createEyeballTexture(): THREE.DataTexture {
-  const w = 512;
-  const h = 256;
-  const data = new Uint8Array(w * h * 4);
+export function paintEyeballTextureData(
+  data: Uint8Array,
+  w: number,
+  h: number,
+  irisHex: string = DEFAULT_CHARACTER_APPEARANCE.irisColor,
+): void {
+  const normalizedIris = sanitizeHexColor(irisHex, DEFAULT_CHARACTER_APPEARANCE.irisColor);
+  const isDefaultIris = normalizedIris === DEFAULT_CHARACTER_APPEARANCE.irisColor;
+  const base = hexToRgbBytes(normalizedIris);
+
+  const fiberR = isDefaultIris ? 8 : Math.max(6, Math.round(6 + base.r * 0.08));
+  const fiberG = isDefaultIris ? 16 : Math.max(6, Math.round(6 + base.g * 0.08));
+  const fiberB = isDefaultIris ? 18 : Math.max(6, Math.round(6 + base.b * 0.08));
+
+  const glowR = isDefaultIris ? 72 : Math.round(52 + (255 - base.r) * 0.24);
+  const glowG = isDefaultIris ? 82 : Math.round(52 + (255 - base.g) * 0.24);
+  const glowB = isDefaultIris ? 54 : Math.round(44 + (255 - base.b) * 0.2);
+
+  const shadeR = isDefaultIris ? 24 : Math.round(base.r * 0.28 + 10);
+  const shadeG = isDefaultIris ? 44 : Math.round(base.g * 0.28 + 10);
+  const shadeB = isDefaultIris ? 38 : Math.round(base.b * 0.28 + 10);
+
+  const limbR = isDefaultIris ? 14 : Math.round(base.r * 0.32 + 4);
+  const limbG = isDefaultIris ? 38 : Math.round(base.g * 0.30 + 6);
+  const limbB = isDefaultIris ? 64 : Math.round(base.b * 0.34 + 10);
 
   // Angular radii (radians from front gaze axis)
   const irisR = 0.50;
@@ -234,20 +279,20 @@ function createEyeballTexture(): THREE.DataTexture {
         Math.cos(radialAngle * 14 - 0.7) * 0.2;
       const normR = ang / irisR;
 
-      // Rich cartoon cerulean-teal gradient with brighter lower arc
+      // Rich cartoon iris gradient with brighter lower arc and soft upper lid shade
       const lowerGlow = smoothstep(0.05, -0.35, dirY) * smoothstep(0.35, 0.85, normR) * 0.48;
       const upperShade = smoothstep(0.0, 0.45, dirY) * 0.26;
 
-      let rr = 34 + fiber * 8 + lowerGlow * 72 - upperShade * 24;
-      let gg = 132 + fiber * 16 + lowerGlow * 82 - upperShade * 44;
-      let bb = 186 + fiber * 18 + lowerGlow * 54 - upperShade * 38;
+      let rr = base.r + fiber * fiberR + lowerGlow * glowR - upperShade * shadeR;
+      let gg = base.g + fiber * fiberG + lowerGlow * glowG - upperShade * shadeG;
+      let bb = base.b + fiber * fiberB + lowerGlow * glowB - upperShade * shadeB;
 
       // Dark limbal border framing the iris naturally
       if (normR > limbalInner / irisR) {
         const lt = smoothstep(limbalInner / irisR, 0.96, normR);
-        rr = rr * (1 - lt) + 14 * lt;
-        gg = gg * (1 - lt) + 38 * lt;
-        bb = bb * (1 - lt) + 64 * lt;
+        rr = rr * (1 - lt) + limbR * lt;
+        gg = gg * (1 - lt) + limbG * lt;
+        bb = bb * (1 - lt) + limbB * lt;
       }
 
       // Soft inner shadow around pupil
@@ -288,8 +333,21 @@ function createEyeballTexture(): THREE.DataTexture {
       data[idx + 3] = 255;
     }
   }
+}
 
-  const tex = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
+/**
+ * Generates a high-resolution spherical cartoon eyeball texture (512×256) with
+ * exact angular-distance drawing centered at (u=0.5, v=0.5) so iris, limbal ring,
+ * pupil, and dual catchlights stay crisp & perfectly circular with zero z-fighting.
+ * Mount on a SphereGeometry rotated `rotation.y = -Math.PI / 2` so +X faces +Z.
+ */
+export function createEyeballTexture(
+  irisHex: string = DEFAULT_CHARACTER_APPEARANCE.irisColor,
+): THREE.DataTexture {
+  const data = new Uint8Array(EYEBALL_TEX_WIDTH * EYEBALL_TEX_HEIGHT * 4);
+  paintEyeballTextureData(data, EYEBALL_TEX_WIDTH, EYEBALL_TEX_HEIGHT, irisHex);
+
+  const tex = new THREE.DataTexture(data, EYEBALL_TEX_WIDTH, EYEBALL_TEX_HEIGHT, THREE.RGBAFormat);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.magFilter = THREE.LinearFilter;
   tex.minFilter = THREE.LinearMipmapLinearFilter;
@@ -299,6 +357,83 @@ function createEyeballTexture(): THREE.DataTexture {
   tex.flipY = false;
   tex.needsUpdate = true;
   return tex;
+}
+
+/**
+ * Updates an existing eyeball `DataTexture` in-place with a new iris colour.
+ * Zero texture reallocation or GPU churn during live colour-picker drags.
+ */
+export function updateEyeballTexture(tex: THREE.DataTexture, irisHex: string): void {
+  const img = tex.image as { data?: Uint8Array; width?: number; height?: number };
+  if (!(img?.data instanceof Uint8Array) || !img.width || !img.height) {
+    return;
+  }
+  paintEyeballTextureData(img.data, img.width, img.height, irisHex);
+  tex.needsUpdate = true;
+}
+
+/**
+ * Applies a `CharacterAppearance` to an already-built procedural humanoid rig
+ * strictly via material colour & in-place iris texture updates.
+ * Never rebuilds geometry, skeleton, skin weights, DQS shader patches, or shadow materials.
+ * Returns `true` if at least one material or texture was changed.
+ */
+export function applyHumanoidAppearance(
+  root: THREE.Object3D,
+  appearance?: CharacterAppearance | null,
+  fallbackJacketColor?: string,
+): boolean {
+  const refs = root.userData.appearanceMaterials as HumanoidMaterialRefs | undefined;
+  if (!refs) return false;
+
+  const safe = resolveCharacterAppearance(appearance, fallbackJacketColor);
+  const prev = root.userData.appliedAppearance as CharacterAppearance | undefined;
+  let changed = false;
+
+  if (!prev || prev.skinColor !== safe.skinColor) {
+    refs.skinMat.color.set(safe.skinColor);
+    refs.headSkinMat.color.set(safe.skinColor);
+    changed = true;
+  }
+  if (!prev || prev.hairColor !== safe.hairColor) {
+    refs.hairMat.color.set(safe.hairColor);
+    changed = true;
+  }
+  if (!prev || prev.eyebrowColor !== safe.eyebrowColor) {
+    refs.eyebrowMat.color.set(safe.eyebrowColor);
+    changed = true;
+  }
+  if (!prev || prev.irisColor !== safe.irisColor) {
+    updateEyeballTexture(refs.eyeballTexture, safe.irisColor);
+    changed = true;
+  }
+  if (!prev || prev.lipColor !== safe.lipColor) {
+    refs.lipMat.color.set(safe.lipColor);
+    changed = true;
+  }
+  if (!prev || prev.jacketColor !== safe.jacketColor) {
+    refs.jacketMat.color.set(safe.jacketColor);
+    changed = true;
+  }
+  if (!prev || prev.pantsColor !== safe.pantsColor) {
+    refs.pantsMat.color.set(safe.pantsColor);
+    changed = true;
+  }
+  if (!prev || prev.beltColor !== safe.beltColor) {
+    refs.beltMat.color.set(safe.beltColor);
+    changed = true;
+  }
+  if (!prev || prev.shoeUpperColor !== safe.shoeUpperColor) {
+    refs.shoeUpperMat.color.set(safe.shoeUpperColor);
+    changed = true;
+  }
+  if (!prev || prev.shoeSoleColor !== safe.shoeSoleColor) {
+    refs.shoeSoleMat.color.set(safe.shoeSoleColor);
+    changed = true;
+  }
+
+  root.userData.appliedAppearance = { ...safe };
+  return changed;
 }
 
 /**
@@ -859,10 +994,12 @@ function createEyebrowGeometry(side: -1 | 1): THREE.BufferGeometry {
  */
 export function createRiggedSampleHumanoid(
   objectId: string,
-  jacketColor = '#e07a3f',
+  jacketColor = DEFAULT_CHARACTER_APPEARANCE.jacketColor,
   proportions?: CharacterProportions,
+  appearance?: CharacterAppearance,
 ): THREE.Group {
   const p = cloneCharacterProportions(proportions);
+  const app = resolveCharacterAppearance(appearance, jacketColor);
   const h = p.bodyHeight;
   const legL = p.legLength * h;
   const armL = p.armLength * h;
@@ -880,43 +1017,57 @@ export function createRiggedSampleHumanoid(
   root.userData.proportions = p;
 
   // Calibrated PBR material palette with consistent skin across head, neck, ears, hands
+  // Each character instance owns its own independent materials & eyeball texture.
   const jacketMat = new THREE.MeshStandardMaterial({
-    color: jacketColor,
+    color: app.jacketColor,
     roughness: 0.72,
     metalness: 0.04,
   });
   jacketMat.name = 'ocs_primary_tint';
 
   const skinMat = new THREE.MeshStandardMaterial({
-    color: '#f2c39e',
+    color: app.skinColor,
     roughness: 0.62,
     metalness: 0.0,
   });
+  skinMat.name = 'ocs_mat_skin';
 
   const headSkinMat = new THREE.MeshStandardMaterial({
-    color: '#f2c39e',
+    color: app.skinColor,
     roughness: 0.62,
     metalness: 0.0,
     vertexColors: true,
   });
+  headSkinMat.name = 'ocs_mat_head_skin';
 
   const pantsMat = new THREE.MeshStandardMaterial({
-    color: '#2e3a4e',
+    color: app.pantsColor,
     roughness: 0.82,
     metalness: 0.02,
   });
+  pantsMat.name = 'ocs_mat_pants';
 
   const beltMat = new THREE.MeshStandardMaterial({
-    color: '#1e222b',
+    color: app.beltColor,
     roughness: 0.45,
     metalness: 0.15,
   });
+  beltMat.name = 'ocs_mat_belt';
 
   const hairMat = new THREE.MeshStandardMaterial({
-    color: '#3a2d26',
+    color: app.hairColor,
     roughness: 0.76,
     metalness: 0.04,
   });
+  hairMat.name = 'ocs_mat_hair';
+
+  // Independent eyebrow material (split from hairMat in V1.2 Phase 1)
+  const eyebrowMat = new THREE.MeshStandardMaterial({
+    color: app.eyebrowColor,
+    roughness: 0.76,
+    metalness: 0.04,
+  });
+  eyebrowMat.name = 'ocs_mat_eyebrow';
 
   const mouthCavityMat = new THREE.MeshStandardMaterial({
     color: '#3b161b',
@@ -925,16 +1076,18 @@ export function createRiggedSampleHumanoid(
   });
 
   const shoeUpperMat = new THREE.MeshStandardMaterial({
-    color: '#d9dfe9',
+    color: app.shoeUpperColor,
     roughness: 0.48,
     metalness: 0.08,
   });
+  shoeUpperMat.name = 'ocs_mat_shoe_upper';
 
   const shoeSoleMat = new THREE.MeshStandardMaterial({
-    color: '#262b36',
+    color: app.shoeSoleColor,
     roughness: 0.85,
     metalness: 0.0,
   });
+  shoeSoleMat.name = 'ocs_mat_shoe_sole';
 
   // V1.1 Phase 2: Hybrid Dual Quaternion Skinning for smooth, volume-preserving joint deformation
   // on procedural organic SkinnedMeshes (safe on shared non-skinned eyelids via #ifdef USE_SKINNING).
@@ -943,7 +1096,7 @@ export function createRiggedSampleHumanoid(
     applyHybridDqsToMaterial(m, DEFAULT_HYBRID_DQS_BLEND);
   }
 
-  const eyeballTex = createEyeballTexture();
+  const eyeballTex = createEyeballTexture(app.irisColor);
   const eyeMat = new THREE.MeshPhysicalMaterial({
     color: '#ffffff',
     map: eyeballTex,
@@ -952,12 +1105,31 @@ export function createRiggedSampleHumanoid(
     clearcoat: 0.45,
     clearcoatRoughness: 0.14,
   });
+  eyeMat.name = 'ocs_mat_iris';
 
   const lipMat = new THREE.MeshStandardMaterial({
-    color: '#c97b6d',
+    color: app.lipColor,
     roughness: 0.48,
     metalness: 0.0,
   });
+  lipMat.name = 'ocs_mat_lip';
+
+  const appearanceMaterials: HumanoidMaterialRefs = {
+    skinMat,
+    headSkinMat,
+    hairMat,
+    eyebrowMat,
+    eyeMat,
+    eyeballTexture: eyeballTex,
+    lipMat,
+    jacketMat,
+    pantsMat,
+    beltMat,
+    shoeUpperMat,
+    shoeSoleMat,
+  };
+  root.userData.appearanceMaterials = appearanceMaterials;
+  root.userData.appliedAppearance = { ...app };
 
   const teethMat = new THREE.MeshStandardMaterial({
     color: '#f3efe6',
@@ -1126,7 +1298,7 @@ export function createRiggedSampleHumanoid(
     const browMesh = addMesh(
       headVisual,
       createEyebrowGeometry(side),
-      hairMat,
+      eyebrowMat,
       `${label} Eyebrow`,
       [side * 0.086, 0.236, 0.194],
     );

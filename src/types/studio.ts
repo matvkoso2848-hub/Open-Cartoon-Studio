@@ -1,5 +1,6 @@
 import type { CharacterProportions } from '../engine/characterProportions';
-export type { CharacterProportions };
+import type { CharacterAppearance } from '../engine/characterAppearance';
+export type { CharacterProportions, CharacterAppearance };
 
 export interface Vec3 {
   x: number;
@@ -370,6 +371,8 @@ export interface SceneObjectData {
   phonemeTrack?: PhonemeKeyframe[];
   /** Adjustable procedural humanoid body proportions (Version 0.5) */
   proportions?: CharacterProportions;
+  /** Optional versioned procedural humanoid colour customization (V1.2 Phase 1) */
+  appearance?: CharacterAppearance;
   /** Optional per-character physics & collision solver settings (Version 0.8 Stage C) */
   physicsConfig?: CharacterPhysicsSettings;
   /** Optional opt-in secondary motion, balance & grounding settings (Version 0.9 Stage C) */

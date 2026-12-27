@@ -5,6 +5,7 @@ import {
   AnimationClipInstance,
   BoneTransformData,
   CameraPreset,
+  CharacterAppearance,
   CharacterPhysicsSettings,
   CharacterProportions,
   EmbeddedClipInfo,
@@ -1123,9 +1124,39 @@ export default function App() {
       commitProjectEdit(
         (prev) => ({
           ...prev,
-          objects: prev.objects.map((o) => (o.id === id ? { ...o, color } : o)),
+          objects: prev.objects.map((o) => {
+            if (o.id !== id) return o;
+            if (o.kind === 'humanoid' && o.appearance) {
+              return { ...o, color, appearance: { ...o.appearance, jacketColor: color } };
+            }
+            return { ...o, color };
+          }),
         }),
         { label: 'Change color', coalesceKey: `color:${id}` },
+      );
+    },
+    [commitProjectEdit],
+  );
+
+  const handleUpdateAppearance = useCallback(
+    (
+      id: string,
+      appearance: CharacterAppearance,
+      options?: { label?: string; coalesceKey?: string },
+    ) => {
+      commitProjectEdit(
+        (prev) => ({
+          ...prev,
+          objects: prev.objects.map((o) =>
+            o.id === id
+              ? { ...o, color: appearance.jacketColor, appearance }
+              : o,
+          ),
+        }),
+        {
+          label: options?.label ?? 'Update appearance',
+          coalesceKey: options?.coalesceKey,
+        },
       );
     },
     [commitProjectEdit],
@@ -3163,6 +3194,7 @@ export default function App() {
     onUpdateTransform: handleUpdateTransform,
     onResetTransform: handleResetTransform,
     onUpdateColor: handleUpdateColor,
+    onUpdateAppearance: handleUpdateAppearance,
     onUpdateProportions: handleUpdateProportions,
     onDeleteObject: handleDeleteObject,
     onAddKeyframe: handleAddKeyframe,
