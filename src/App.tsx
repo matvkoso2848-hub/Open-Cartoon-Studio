@@ -6,6 +6,7 @@ import {
   BoneTransformData,
   CameraPreset,
   CharacterAppearance,
+  CharacterFace,
   CharacterPhysicsSettings,
   CharacterProportions,
   EmbeddedClipInfo,
@@ -39,6 +40,7 @@ import {
   createIdentityTransform,
 } from './types/studio';
 import type { ClipAddMode } from './components/AnimationPanel';
+import { sanitizeCharacterFace } from './engine/characterFace';
 import { SceneController } from './engine/sceneController';
 import {
   evaluateBonePosesAtFrame,
@@ -1156,6 +1158,33 @@ export default function App() {
         {
           label: options?.label ?? 'Update appearance',
           coalesceKey: options?.coalesceKey,
+        },
+      );
+    },
+    [commitProjectEdit],
+  );
+
+  const handleUpdateFace = useCallback(
+    (
+      id: string,
+      face: CharacterFace | undefined,
+      options?: { label?: string; coalesceKey?: string },
+    ) => {
+      const sanitized = sanitizeCharacterFace(face);
+      commitProjectEdit(
+        (prev) => ({
+          ...prev,
+          objects: prev.objects.map((o) => {
+            if (o.id !== id) return o;
+            if (sanitized) return { ...o, face: sanitized };
+            const rest = { ...o };
+            delete rest.face;
+            return rest;
+          }),
+        }),
+        {
+          label: options?.label ?? 'Update facial structure',
+          coalesceKey: options?.coalesceKey ?? `face:${id}`,
         },
       );
     },

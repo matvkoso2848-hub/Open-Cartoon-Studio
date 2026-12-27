@@ -16,6 +16,7 @@
  */
 import * as THREE from 'three';
 import { CharacterProportions } from '../types/studio';
+import { ResolvedFaceLayout, resolveFaceLayout } from './characterFace';
 import {
   distToSegment,
   extractSurfaceNetsMesh,
@@ -1307,12 +1308,24 @@ export function createUnifiedFootOrganicMesh(
  *    Cranium + Cheekbones + Brow + Jawline + Nape + Integrated Nose + Integrated Ears
  *    + Carved Orbital Eye Sockets (matching V0.4.1 eyeball/eyelid coordinates exactly!).
  */
-export function createOrganicSculptedHeadGeometry(headRoundness = 1.0): THREE.BufferGeometry {
-  const roundFactor = 0.86 + 0.14 * headRoundness;
-  const rx = 0.224 * roundFactor;
-  const ry = 0.24 * (1 / Math.sqrt(0.92 + 0.08 * headRoundness));
-  const rz = 0.226;
-  const earX = 0.208 * roundFactor;
+export function createOrganicSculptedHeadGeometry(
+  headRoundness = 1.0,
+  layoutOverride?: ResolvedFaceLayout,
+): THREE.BufferGeometry {
+  const layout = layoutOverride ?? resolveFaceLayout(undefined, headRoundness);
+  const roundFactor = layout.roundFactor;
+  const rx = layout.head.rx;
+  const ry = layout.head.ry;
+  const rz = layout.head.rz;
+  const earX = layout.ears.earX;
+  const earSize = layout.ears.sizeScale;
+  const jawW = layout.jaw.widthScale;
+  const cheekFull = layout.cheeks.fullnessScale;
+  const chinOffZ = layout.jaw.chinProjectionOffset;
+  const nose = layout.nose;
+  const eyeLeft = layout.eyes.socketLeftCenter;
+  const eyeRight = layout.eyes.socketRightCenter;
+  const eyeSockR = layout.eyes.socketRadii;
 
   const headSDF = (x: number, y: number, z: number): number => {
     // Upper cranium dome + balanced occipital curve nested cleanly inside the fitted Hair Cap!
@@ -1326,11 +1339,37 @@ export function createOrganicSculptedHeadGeometry(headRoundness = 1.0): THREE.Bu
 
     // Appealing rounded midface, soft cheekbones & smooth jaw/chin sweep
     const dFace = sdEllipsoid(x, y, z, 0, 0.118, 0.036, rx * 0.86, ry * 0.59, rz * 0.84);
-    const dCheekL = sdEllipsoid(x, y, z, -0.104 * roundFactor, 0.108, 0.102, 0.09 * roundFactor, 0.072, 0.084);
-    const dCheekR = sdEllipsoid(x, y, z, 0.104 * roundFactor, 0.108, 0.102, 0.09 * roundFactor, 0.072, 0.084);
-    const dJawL = sdTaperedCapsule(x, y, z, -0.116 * roundFactor, 0.076, 0.024, -0.024, 0.016, 0.102, 0.052, 0.054);
-    const dJawR = sdTaperedCapsule(x, y, z, 0.116 * roundFactor, 0.076, 0.024, 0.024, 0.016, 0.102, 0.052, 0.054);
-    const dChin = sdEllipsoid(x, y, z, 0, 0.014, 0.098, 0.074, 0.058, 0.08);
+    const dCheekL = sdEllipsoid(
+      x, y, z,
+      -0.104 * roundFactor * layout.head.widthScale,
+      0.108,
+      0.102,
+      0.09 * roundFactor * cheekFull,
+      0.072 * cheekFull,
+      0.084 * cheekFull,
+    );
+    const dCheekR = sdEllipsoid(
+      x, y, z,
+      0.104 * roundFactor * layout.head.widthScale,
+      0.108,
+      0.102,
+      0.09 * roundFactor * cheekFull,
+      0.072 * cheekFull,
+      0.084 * cheekFull,
+    );
+    const dJawL = sdTaperedCapsule(
+      x, y, z,
+      -0.116 * roundFactor * jawW, 0.076, 0.024,
+      -0.024 * jawW, 0.016, 0.102 + chinOffZ * 0.6,
+      0.052, 0.054,
+    );
+    const dJawR = sdTaperedCapsule(
+      x, y, z,
+      0.116 * roundFactor * jawW, 0.076, 0.024,
+      0.024 * jawW, 0.016, 0.102 + chinOffZ * 0.6,
+      0.052, 0.054,
+    );
+    const dChin = sdEllipsoid(x, y, z, 0, 0.014, 0.098 + chinOffZ, 0.074, 0.058, 0.08);
 
     d = smin(d, dFace, 0.068);
     d = smin(d, Math.min(dCheekL, dCheekR), 0.052);
@@ -1338,36 +1377,79 @@ export function createOrganicSculptedHeadGeometry(headRoundness = 1.0): THREE.Bu
     d = smin(d, dChin, 0.058);
 
     // Appealing rounded button-cartoon nose (smooth bridge into soft tip — no pointed beak!)
-    const dNoseBridge = sdTaperedCapsule(x, y, z, 0, 0.16, 0.19, 0, 0.118, 0.214, 0.014, 0.023);
-    const dNoseTip = sdEllipsoid(x, y, z, 0, 0.114, 0.222, 0.026, 0.022, 0.025);
-    const dAlaL = sdEllipsoid(x, y, z, -0.016, 0.11, 0.21, 0.014, 0.013, 0.016);
-    const dAlaR = sdEllipsoid(x, y, z, 0.016, 0.11, 0.21, 0.014, 0.013, 0.016);
+    const dNoseBridge = sdTaperedCapsule(
+      x, y, z,
+      nose.bridgeTop.x, nose.bridgeTop.y, nose.bridgeTop.z,
+      nose.bridgeBottom.x, nose.bridgeBottom.y, nose.bridgeBottom.z,
+      nose.bridgeTopRadius, nose.bridgeBottomRadius,
+    );
+    const dNoseTip = sdEllipsoid(
+      x, y, z,
+      nose.tipCenter.x, nose.tipCenter.y, nose.tipCenter.z,
+      nose.tipRadii.x, nose.tipRadii.y, nose.tipRadii.z,
+    );
+    const dAlaL = sdEllipsoid(
+      x, y, z,
+      nose.alaRight.x, nose.alaRight.y, nose.alaRight.z,
+      nose.alaRadii.x, nose.alaRadii.y, nose.alaRadii.z,
+    );
+    const dAlaR = sdEllipsoid(
+      x, y, z,
+      nose.alaLeft.x, nose.alaLeft.y, nose.alaLeft.z,
+      nose.alaRadii.x, nose.alaRadii.y, nose.alaRadii.z,
+    );
     const dNose = smin(smin(dNoseBridge, dNoseTip, 0.018), Math.min(dAlaL, dAlaR), 0.014);
     d = smin(d, dNose, 0.024);
 
     // Integrated sculpted Ears tilted subtly backward with crisp helix rim & recessed concha bowl
     for (const side of [-1, 1] as const) {
-      const ex = side * earX;
-      const dEarUpper = sdEllipsoid(x, y, z, ex, 0.146, -0.02, 0.023, 0.042, 0.036);
-      const dEarLobe = sdEllipsoid(x, y, z, ex - side * 0.004, 0.108, -0.012, 0.019, 0.028, 0.026);
+      const upper = side > 0 ? layout.ears.leftUpper : layout.ears.rightUpper;
+      const lobe = side > 0 ? layout.ears.leftLobe : layout.ears.rightLobe;
+      const dEarUpper = sdEllipsoid(
+        x, y, z,
+        upper.x, upper.y, upper.z,
+        0.023 * earSize, 0.042 * earSize, 0.036 * earSize,
+      );
+      const dEarLobe = sdEllipsoid(
+        x, y, z,
+        lobe.x, lobe.y, lobe.z,
+        0.019 * earSize, 0.028 * earSize, 0.026 * earSize,
+      );
       const dEar = smin(dEarUpper, dEarLobe, 0.016);
-      const dConcha = sdSphere(x, y, z, ex + side * 0.017, 0.132, 0.002, 0.022);
+      const dConcha = sdSphere(
+        x, y, z,
+        upper.x + side * 0.017 * earSize,
+        (upper.y + lobe.y) * 0.5 + 0.005,
+        upper.z + 0.022,
+        0.022 * earSize,
+      );
       const earCarved = ssub(dEar, dConcha, 0.009);
       d = smin(d, earCarved, 0.02);
     }
 
-    // Smoothly carve orbital eye sockets at EXACT V0.4.1 eyeball anchors (±0.084, 0.165, 0.162)
-    // so spherical eyeballs and watertight curved eyelids seat inside naturally!
-    const dSockL = sdEllipsoid(x, y, z, -0.084, 0.165, 0.184, 0.056, 0.052, 0.052);
-    const dSockR = sdEllipsoid(x, y, z, 0.084, 0.165, 0.184, 0.056, 0.052, 0.052);
+    // Smoothly carve orbital eye sockets from shared layout so eyeballs & eyelids seat naturally!
+    const dSockL = sdEllipsoid(
+      x, y, z,
+      eyeRight.x, eyeRight.y, eyeRight.z,
+      eyeSockR.x, eyeSockR.y, eyeSockR.z,
+    );
+    const dSockR = sdEllipsoid(
+      x, y, z,
+      eyeLeft.x, eyeLeft.y, eyeLeft.z,
+      eyeSockR.x, eyeSockR.y, eyeSockR.z,
+    );
     d = ssub(d, Math.min(dSockL, dSockR), 0.026);
 
     return d;
   };
 
+  const boundsPadX = earX + 0.068 + Math.max(0, earSize - 1) * 0.04;
+  const boundsPadZMax = Math.max(0.305, nose.tipCenter.z + nose.tipRadii.z + 0.06, 0.178 + chinOffZ + 0.08);
+  const boundsPadYMax = Math.max(0.455, 0.194 + ry * 0.87 + 0.075);
+
   return extractSurfaceNetsMesh({
-    boundsMin: [-(earX + 0.068), -0.105, -0.295],
-    boundsMax: [earX + 0.068, 0.455, 0.305],
+    boundsMin: [-boundsPadX, -0.105, -0.295],
+    boundsMax: [boundsPadX, boundsPadYMax, boundsPadZMax],
     cellSize: 0.0185,
     sdf: headSDF,
     smoothIterations: 3,

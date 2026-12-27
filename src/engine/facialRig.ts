@@ -13,6 +13,7 @@ import {
   Vec3,
   roundNum,
 } from '../types/studio';
+import { ResolvedFaceLayout, resolveFaceLayout } from './characterFace';
 
 function clamp(v: number, min: number, max: number): number {
   return Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : min;
@@ -807,15 +808,23 @@ export function computeGazeLookForTarget(
   headWorldPos: Vec3,
   headWorldQuat: THREE.Quaternion,
   targetWorldPos: Vec3,
+  options?: { layout?: ResolvedFaceLayout; headScale?: number },
 ): {
   eyeLeftLookX: number;
   eyeLeftLookY: number;
   eyeRightLookX: number;
   eyeRightLookY: number;
 } {
+  const layout = options?.layout ?? resolveFaceLayout();
+  const hs = Number.isFinite(options?.headScale) && (options?.headScale ?? 0) > 0 ? options!.headScale! : 1;
   _gazeInvQuat.copy(headWorldQuat).invert();
-  const computeOneEye = (eyeLocalOffsetX: number) => {
-    const eyeLocalOffset = new THREE.Vector3(eyeLocalOffsetX, 0.152, 0.194).applyQuaternion(headWorldQuat);
+
+  const computeOneEye = (eyeCenter: Vec3) => {
+    const eyeLocalOffset = new THREE.Vector3(
+      eyeCenter.x * hs,
+      eyeCenter.y * hs,
+      eyeCenter.z * hs,
+    ).applyQuaternion(headWorldQuat);
     _gazeLocalDir.set(
       targetWorldPos.x - (headWorldPos.x + eyeLocalOffset.x),
       targetWorldPos.y - (headWorldPos.y + eyeLocalOffset.y),
@@ -837,8 +846,9 @@ export function computeGazeLookForTarget(
     };
   };
 
-  const left = computeOneEye(-0.092);
-  const right = computeOneEye(0.092);
+  // Match shared anatomical eye centers: Left at +X, Right at -X
+  const left = computeOneEye(layout.eyes.leftCenter);
+  const right = computeOneEye(layout.eyes.rightCenter);
   return {
     eyeLeftLookX: left.x,
     eyeLeftLookY: left.y,
@@ -992,8 +1002,16 @@ export function composeFinalFacePose(params: {
  * curved eyebrows, hinged jaw/chin, teeth, tongue, morphable upper/lower lips,
  * mouth corners, and cheeks.
  */
-export function applyFacePoseToHumanoid(root: THREE.Object3D, rawFace: FacePoseData): void {
+export function applyFacePoseToHumanoid(
+  root: THREE.Object3D,
+  rawFace: FacePoseData,
+  layoutOverride?: ResolvedFaceLayout,
+): void {
   const face = upgradeFacePose(rawFace);
+  const layout =
+    layoutOverride ??
+    (root.userData.faceLayout as ResolvedFaceLayout | undefined) ??
+    resolveFaceLayout();
 
   // 1) Eyeball pivot rotation (spherical gaze tracking)
   const applyEye = (label: 'Left' | 'Right', lx: number, ly: number, blink: number, squint: number, widen: number) => {
@@ -1010,13 +1028,13 @@ export function applyFacePoseToHumanoid(root: THREE.Object3D, rawFace: FacePoseD
     const wi = clamp(widen, 0, 1);
 
     if (upperLid) {
-      // Open neutral ≈ -0.58 rad (above iris), Wide ≈ -0.90, Squint ≈ -0.24, Closed ≈ +0.04 (seals cleanly just below equator)
-      const baseOpen = -0.58 - wi * 0.32 + sq * 0.34;
+      // Open neutral ≈ -0.58 rad (above iris), Wide ≈ -0.90, Squint ≈ -0.24, Closed ≈ +0.04
+      const baseOpen = layout.eyes.upperLidRestRotX - wi * 0.32 + sq * 0.34;
       upperLid.rotation.x = baseOpen + (0.04 - baseOpen) * b;
     }
     if (lowerLid) {
-      // Open neutral ≈ +0.52 rad (below iris), Wide ≈ +0.78, Squint ≈ +0.02, Closed ≈ +0.02 (tucks strictly behind upper lid shell)
-      const baseLow = 0.52 + wi * 0.26 - sq * 0.5;
+      // Open neutral ≈ +0.52 rad (below iris), Wide ≈ +0.78, Squint ≈ +0.02, Closed ≈ +0.02
+      const baseLow = layout.eyes.lowerLidRestRotX + wi * 0.26 - sq * 0.5;
       lowerLid.rotation.x = baseLow + (0.02 - baseLow) * b;
     }
   };
@@ -1038,23 +1056,23 @@ export function applyFacePoseToHumanoid(root: THREE.Object3D, rawFace: FacePoseD
     face.eyeWidenRight ?? 0,
   );
 
-  // 2) Curved eyebrows (height, horizontal furrow/spread, tilt angle)
+  // 2) Curved eyebrows (resolved anchor + animation offset)
   const leftBrow = root.getObjectByName('Left Eyebrow');
   const rightBrow = root.getObjectByName('Right Eyebrow');
   if (leftBrow) {
     const raise = clamp(face.browLeftRaise, -1, 1);
     const tilt = clamp(face.browLeftTilt, -1, 1);
     const fx = clamp(face.browLeftX ?? 0, -1, 1);
-    leftBrow.position.x = 0.086 + fx * 0.015;
-    leftBrow.position.y = 0.236 + raise * 0.032;
+    leftBrow.position.x = layout.eyebrows.leftAnchor.x + fx * 0.015;
+    leftBrow.position.y = layout.eyebrows.leftAnchor.y + raise * 0.032;
     leftBrow.rotation.z = tilt * 0.42;
   }
   if (rightBrow) {
     const raise = clamp(face.browRightRaise, -1, 1);
     const tilt = clamp(face.browRightTilt, -1, 1);
     const fx = clamp(face.browRightX ?? 0, -1, 1);
-    rightBrow.position.x = -0.086 - fx * 0.015;
-    rightBrow.position.y = 0.236 + raise * 0.032;
+    rightBrow.position.x = layout.eyebrows.rightAnchor.x - fx * 0.015;
+    rightBrow.position.y = layout.eyebrows.rightAnchor.y + raise * 0.032;
     rightBrow.rotation.z = -tilt * 0.42;
   }
 
@@ -1078,7 +1096,7 @@ export function applyFacePoseToHumanoid(root: THREE.Object3D, rawFace: FacePoseD
   const tongue = root.getObjectByName('Tongue');
   if (tongue) {
     tongue.visible = openAmt > 0.22;
-    tongue.position.y = -0.018 + (mouthOpen > 0.35 ? 0.006 : 0);
+    tongue.position.y = layout.mouth.tongueAnchor.y + (mouthOpen > 0.35 ? 0.006 : 0);
   }
 
   // 4) Morphable Upper & Lower Lips + Mouth Corners + Mouth Cavity + Cheeks
@@ -1113,32 +1131,40 @@ export function applyFacePoseToHumanoid(root: THREE.Object3D, rawFace: FacePoseD
 
   const lipScaleX = Math.max(0.55, 1 + width * 0.22 + stretch * 0.14 - pucker * 0.3);
   if (upperLip) {
-    upperLip.position.y = 0.059 + upperRaise * 0.012;
-    upperLip.position.z = 0.205 + pucker * 0.01;
-    upperLip.scale.set(lipScaleX, 1, 1 + pucker * 0.14);
+    upperLip.position.y = layout.mouth.upperLipAnchor.y + upperRaise * 0.012;
+    upperLip.position.z = layout.mouth.upperLipAnchor.z + pucker * 0.01;
+    upperLip.scale.set(
+      lipScaleX * layout.mouth.widthScale,
+      layout.mouth.upperLipThicknessScale,
+      1 + pucker * 0.14,
+    );
   }
   if (lowerLip) {
-    lowerLip.position.y = -0.011 - lowerDrop * 0.014 - upperRaise * 0.003;
-    lowerLip.position.z = 0.184 + pucker * 0.01;
-    lowerLip.scale.set(lipScaleX, 1, 1 + pucker * 0.14);
+    lowerLip.position.y = layout.mouth.lowerLipAnchor.y - lowerDrop * 0.014 - upperRaise * 0.003;
+    lowerLip.position.z = layout.mouth.lowerLipAnchor.z + pucker * 0.01;
+    lowerLip.scale.set(
+      lipScaleX * layout.mouth.widthScale,
+      layout.mouth.lowerLipThicknessScale,
+      1 + pucker * 0.14,
+    );
   }
 
   // Subtle mouth corner anchors keep upper/lower lips joined continuously during smiles & smirks
   const leftCorner = root.getObjectByName('Left MouthCorner');
   const rightCorner = root.getObjectByName('Right MouthCorner');
-  const cornerX = 0.056 * lipScaleX * (1 + Math.max(0, smile) * 0.14 - pucker * 0.25);
+  const cornerX = layout.mouth.cornerBaseX * lipScaleX * (1 + Math.max(0, smile) * 0.14 - pucker * 0.25);
   if (leftCorner) {
     leftCorner.position.set(
       cornerX,
-      0.058 + smile * 0.018 + cornerL * 0.02 - jawOpen * 0.01,
-      0.19 - Math.max(0, smile) * 0.009 + pucker * 0.008,
+      layout.mouth.cornerLeftAnchor.y + smile * 0.018 + cornerL * 0.02 - jawOpen * 0.01,
+      layout.mouth.cornerLeftAnchor.z - Math.max(0, smile) * 0.009 + pucker * 0.008,
     );
   }
   if (rightCorner) {
     rightCorner.position.set(
       -cornerX,
-      0.058 + smile * 0.018 + cornerR * 0.02 - jawOpen * 0.01,
-      0.19 - Math.max(0, smile) * 0.009 + pucker * 0.008,
+      layout.mouth.cornerRightAnchor.y + smile * 0.018 + cornerR * 0.02 - jawOpen * 0.01,
+      layout.mouth.cornerRightAnchor.z - Math.max(0, smile) * 0.009 + pucker * 0.008,
     );
   }
 
@@ -1147,11 +1173,11 @@ export function applyFacePoseToHumanoid(root: THREE.Object3D, rawFace: FacePoseD
   if (cavity) {
     cavity.visible = openAmt > 0.08;
     cavity.scale.set(
-      Math.max(0.45, 1.1 + width * 0.24 - pucker * 0.38),
-      0.08 + openAmt * 0.8,
-      0.56,
+      Math.max(0.45, layout.mouth.cavityRestScale.x + width * 0.24 - pucker * 0.38),
+      layout.mouth.cavityRestScale.y + openAmt * 0.8,
+      layout.mouth.cavityRestScale.z,
     );
-    cavity.position.y = 0.056 - openAmt * 0.016 + smile * 0.005;
+    cavity.position.y = layout.mouth.cavityAnchor.y - openAmt * 0.016 + smile * 0.005;
   }
 
   // Opaque matte cheek cushions lift gently on smiles and puff outward smoothly
@@ -1160,12 +1186,20 @@ export function applyFacePoseToHumanoid(root: THREE.Object3D, rawFace: FacePoseD
   const cL = clamp(face.cheekPuffLeft ?? 0, -1, 1);
   const cR = clamp(face.cheekPuffRight ?? 0, -1, 1);
   if (cheekL) {
-    cheekL.position.y = 0.105 + Math.max(0, smile) * 0.014 + cL * 0.006;
-    cheekL.scale.set(1.06 + cL * 0.14, 0.72 + cL * 0.08, 0.42 + Math.max(0, cL) * 0.28);
+    cheekL.position.y = layout.cheeks.leftAnchor.y + Math.max(0, smile) * 0.014 + cL * 0.006;
+    cheekL.scale.set(
+      layout.cheeks.baseScale.x + cL * 0.14,
+      layout.cheeks.baseScale.y + cL * 0.08,
+      layout.cheeks.baseScale.z + Math.max(0, cL) * 0.28,
+    );
   }
   if (cheekR) {
-    cheekR.position.y = 0.105 + Math.max(0, smile) * 0.014 + cR * 0.006;
-    cheekR.scale.set(1.06 + cR * 0.14, 0.72 + cR * 0.08, 0.42 + Math.max(0, cR) * 0.28);
+    cheekR.position.y = layout.cheeks.rightAnchor.y + Math.max(0, smile) * 0.014 + cR * 0.006;
+    cheekR.scale.set(
+      layout.cheeks.baseScale.x + cR * 0.14,
+      layout.cheeks.baseScale.y + cR * 0.08,
+      layout.cheeks.baseScale.z + Math.max(0, cR) * 0.28,
+    );
   }
 }
 

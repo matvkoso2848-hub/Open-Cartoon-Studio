@@ -1,6 +1,7 @@
 import type { CharacterProportions } from '../engine/characterProportions';
 import type { CharacterAppearance } from '../engine/characterAppearance';
-export type { CharacterProportions, CharacterAppearance };
+import type { CharacterFace } from '../engine/characterFace';
+export type { CharacterProportions, CharacterAppearance, CharacterFace };
 
 export interface Vec3 {
   x: number;
@@ -373,6 +374,8 @@ export interface SceneObjectData {
   proportions?: CharacterProportions;
   /** Optional versioned procedural humanoid colour customization (V1.2 Phase 1) */
   appearance?: CharacterAppearance;
+  /** Optional versioned procedural humanoid facial structure offsets (V1.2 Phase 2A) */
+  face?: CharacterFace;
   /** Optional per-character physics & collision solver settings (Version 0.8 Stage C) */
   physicsConfig?: CharacterPhysicsSettings;
   /** Optional opt-in secondary motion, balance & grounding settings (Version 0.9 Stage C) */

@@ -1,15 +1,20 @@
 import * as THREE from 'three';
 import {
   CharacterAppearance,
+  CharacterFace,
   CharacterProportions,
   ModelMetadata,
   PrimitiveKind,
   Vec3,
   roundNum,
 } from '../types/studio';
-import { applyHumanoidAppearance, createRiggedSampleHumanoid } from './humanoidRig';
+import {
+  applyHumanoidAppearance,
+  createRiggedSampleHumanoid,
+  rebuildHumanoidHead,
+} from './humanoidRig';
 
-export { applyHumanoidAppearance };
+export { applyHumanoidAppearance, rebuildHumanoidHead };
 
 /**
  * Recursively marks all descendant meshes with the owning scene object id
@@ -209,8 +214,9 @@ export function createSampleHumanoid(
   jacketColor = '#e07a3f',
   proportions?: CharacterProportions,
   appearance?: CharacterAppearance,
+  face?: CharacterFace,
 ): THREE.Group {
-  return createRiggedSampleHumanoid(objectId, jacketColor, proportions, appearance);
+  return createRiggedSampleHumanoid(objectId, jacketColor, proportions, appearance, face);
 }
 
 /**

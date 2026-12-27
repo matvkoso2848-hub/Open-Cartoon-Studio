@@ -45,6 +45,7 @@ import {
   evaluatePhonemeTrackAtFrame,
   evaluateProceduralFaceOffset,
 } from './facialRig';
+import type { ResolvedFaceLayout } from './characterFace';
 import { solveChainOnRig } from './ikSolver';
 import { InspectedRig } from './rigInspector';
 import {
@@ -685,6 +686,10 @@ function applyFaceAndMorphsForObject(
       { x: _headWorldPos.x, y: _headWorldPos.y, z: _headWorldPos.z },
       _headWorldQuat,
       gaze.target,
+      {
+        layout: root.userData.faceLayout as ResolvedFaceLayout | undefined,
+        headScale: obj.proportions?.headScale ?? 1,
+      },
     );
     resolvedFace = composeFinalFacePose({
       basePose: resolvedFace ?? createDefaultFacePose(),

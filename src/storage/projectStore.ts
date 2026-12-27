@@ -24,6 +24,7 @@ import {
 } from '../types/studio';
 import { countTotalKeyframes } from '../engine/animationEngine';
 import { sanitizeCharacterAppearance } from '../engine/characterAppearance';
+import { sanitizeCharacterFace } from '../engine/characterFace';
 import { sanitizeCharacterProportions } from '../engine/characterProportions';
 import { PHONEME_ORDER, sanitizeFacePose } from '../engine/facialRig';
 import { resolveSecondaryMotionSettings } from '../engine/secondaryMotion';
@@ -732,6 +733,7 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
       typeof o.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(o.color) ? o.color : '#5a7fa6';
     const appearance =
       kind === 'humanoid' ? sanitizeCharacterAppearance(o.appearance, rawColor) : undefined;
+    const face = kind === 'humanoid' ? sanitizeCharacterFace(o.face) : undefined;
     const safeColor = appearance ? appearance.jacketColor : rawColor;
     const physicsConfig =
       kind === 'humanoid' && o.physicsConfig && typeof o.physicsConfig === 'object'
@@ -772,6 +774,7 @@ export function sanitizeProjectData(candidate: Partial<StudioProject>): StudioPr
       ...(phonemeTrack ? { phonemeTrack } : {}),
       ...(proportions ? { proportions } : {}),
       ...(appearance ? { appearance } : {}),
+      ...(face ? { face } : {}),
       ...(physicsConfig ? { physicsConfig } : {}),
       ...(secondaryMotionConfig ? { secondaryMotionConfig } : {}),
     });

@@ -8,6 +8,13 @@ import {
   sanitizeHexColor,
 } from './characterAppearance';
 import {
+  CharacterFace,
+  DEFAULT_FACE_CONSTANTS,
+  ResolvedFaceLayout,
+  resolveFaceLayout,
+  sanitizeCharacterFace,
+} from './characterFace';
+import {
   createOrganicSculptedHeadGeometry,
   createUnifiedBodyOrganicMesh,
   createUnifiedFootOrganicMesh,
@@ -172,17 +179,44 @@ function evalHeadPoint(
   return [x, y, z];
 }
 
-// Calibrated facial anchor constants (shared across geometry & rest pose)
-const EYE_RADIUS = 0.049;
-const EYE_POS_X = 0.084;
-const EYE_POS_Y = 0.165;
-const EYE_POS_Z = 0.162;
-const UPPER_LID_REST_ROT_X = -0.58;
-const LOWER_LID_REST_ROT_X = 0.52;
-
-
 const EYEBALL_TEX_WIDTH = 512;
 const EYEBALL_TEX_HEIGHT = 256;
+
+export interface EyeballIrisParams {
+  irisRadius: number;
+  limbalInnerRadius: number;
+  pupilRadius: number;
+}
+
+const DEFAULT_IRIS_PARAMS: EyeballIrisParams = {
+  irisRadius: DEFAULT_FACE_CONSTANTS.irisRadius,
+  limbalInnerRadius: DEFAULT_FACE_CONSTANTS.limbalInnerRadius,
+  pupilRadius: DEFAULT_FACE_CONSTANTS.pupilRadius,
+};
+
+function irisParamsEqual(a?: EyeballIrisParams | null, b?: EyeballIrisParams | null): boolean {
+  if (!a || !b) return false;
+  return (
+    Math.abs(a.irisRadius - b.irisRadius) < 1e-6 &&
+    Math.abs(a.limbalInnerRadius - b.limbalInnerRadius) < 1e-6 &&
+    Math.abs(a.pupilRadius - b.pupilRadius) < 1e-6
+  );
+}
+
+export interface HumanoidHeadLocalMaterials {
+  headSkinMat: THREE.MeshStandardMaterial;
+  skinMat: THREE.MeshStandardMaterial;
+  hairMat: THREE.MeshStandardMaterial;
+  eyebrowMat: THREE.MeshStandardMaterial;
+  eyeMat: THREE.MeshPhysicalMaterial;
+  eyeballTexture: THREE.DataTexture;
+  lipMat: THREE.MeshStandardMaterial;
+  mouthCavityMat: THREE.MeshStandardMaterial;
+  teethMat: THREE.MeshStandardMaterial;
+  tongueMat: THREE.MeshStandardMaterial;
+  cheekMat: THREE.MeshStandardMaterial;
+  lashMat: THREE.MeshStandardMaterial;
+}
 
 export interface HumanoidMaterialRefs {
   skinMat: THREE.MeshStandardMaterial;
@@ -210,6 +244,7 @@ export function paintEyeballTextureData(
   w: number,
   h: number,
   irisHex: string = DEFAULT_CHARACTER_APPEARANCE.irisColor,
+  irisParams?: Partial<EyeballIrisParams>,
 ): void {
   const normalizedIris = sanitizeHexColor(irisHex, DEFAULT_CHARACTER_APPEARANCE.irisColor);
   const isDefaultIris = normalizedIris === DEFAULT_CHARACTER_APPEARANCE.irisColor;
@@ -232,9 +267,9 @@ export function paintEyeballTextureData(
   const limbB = isDefaultIris ? 64 : Math.round(base.b * 0.34 + 10);
 
   // Angular radii (radians from front gaze axis)
-  const irisR = 0.50;
-  const limbalInner = 0.42;
-  const pupilR = 0.23;
+  const irisR = irisParams?.irisRadius ?? DEFAULT_IRIS_PARAMS.irisRadius;
+  const limbalInner = irisParams?.limbalInnerRadius ?? DEFAULT_IRIS_PARAMS.limbalInnerRadius;
+  const pupilR = irisParams?.pupilRadius ?? DEFAULT_IRIS_PARAMS.pupilRadius;
 
   // Catchlight centers in local eye-tangent plane (upper-left & subtle lower-right)
   const c1x = 0.14;
@@ -343,9 +378,10 @@ export function paintEyeballTextureData(
  */
 export function createEyeballTexture(
   irisHex: string = DEFAULT_CHARACTER_APPEARANCE.irisColor,
+  irisParams?: Partial<EyeballIrisParams>,
 ): THREE.DataTexture {
   const data = new Uint8Array(EYEBALL_TEX_WIDTH * EYEBALL_TEX_HEIGHT * 4);
-  paintEyeballTextureData(data, EYEBALL_TEX_WIDTH, EYEBALL_TEX_HEIGHT, irisHex);
+  paintEyeballTextureData(data, EYEBALL_TEX_WIDTH, EYEBALL_TEX_HEIGHT, irisHex, irisParams);
 
   const tex = new THREE.DataTexture(data, EYEBALL_TEX_WIDTH, EYEBALL_TEX_HEIGHT, THREE.RGBAFormat);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -360,15 +396,19 @@ export function createEyeballTexture(
 }
 
 /**
- * Updates an existing eyeball `DataTexture` in-place with a new iris colour.
- * Zero texture reallocation or GPU churn during live colour-picker drags.
+ * Updates an existing eyeball `DataTexture` in-place with a new iris colour and/or radii.
+ * Zero texture reallocation or GPU churn during live colour-picker drags or head rebuilds.
  */
-export function updateEyeballTexture(tex: THREE.DataTexture, irisHex: string): void {
+export function updateEyeballTexture(
+  tex: THREE.DataTexture,
+  irisHex: string,
+  irisParams?: Partial<EyeballIrisParams>,
+): void {
   const img = tex.image as { data?: Uint8Array; width?: number; height?: number };
   if (!(img?.data instanceof Uint8Array) || !img.width || !img.height) {
     return;
   }
-  paintEyeballTextureData(img.data, img.width, img.height, irisHex);
+  paintEyeballTextureData(img.data, img.width, img.height, irisHex, irisParams);
   tex.needsUpdate = true;
 }
 
@@ -388,6 +428,7 @@ export function applyHumanoidAppearance(
 
   const safe = resolveCharacterAppearance(appearance, fallbackJacketColor);
   const prev = root.userData.appliedAppearance as CharacterAppearance | undefined;
+  const activeIrisParams = root.userData.appliedIrisParams as EyeballIrisParams | undefined;
   let changed = false;
 
   if (!prev || prev.skinColor !== safe.skinColor) {
@@ -404,7 +445,7 @@ export function applyHumanoidAppearance(
     changed = true;
   }
   if (!prev || prev.irisColor !== safe.irisColor) {
-    updateEyeballTexture(refs.eyeballTexture, safe.irisColor);
+    updateEyeballTexture(refs.eyeballTexture, safe.irisColor, activeIrisParams);
     changed = true;
   }
   if (!prev || prev.lipColor !== safe.lipColor) {
@@ -992,14 +1033,406 @@ function createEyebrowGeometry(side: -1 | 1): THREE.BufferGeometry {
  *      ├─ LeftUpperLeg -> LeftLowerLeg -> LeftFoot
  *      └─ RightUpperLeg -> RightLowerLeg -> RightFoot
  */
+/**
+ * Populates a `Head Visual Root` group solely from the resolved facial layout and
+ * existing shared character materials (zero material or texture allocation).
+ */
+export function populateHeadVisual(
+  headVisual: THREE.Group,
+  layout: ResolvedFaceLayout,
+  mats: HumanoidHeadLocalMaterials,
+  objectId: string,
+): void {
+  const hdR = layout.headRoundness;
+
+  // --- UNIFIED V0.6 SDF ORGANIC SCULPTED HEAD (Integrated Cranium, Cheekbones, Nose, Ears & Eye Sockets) ---
+  addMesh(
+    headVisual,
+    createOrganicSculptedHeadGeometry(hdR, layout),
+    mats.headSkinMat,
+    'Cranium',
+    [0, 0, 0],
+  );
+
+  // Articulated sculpted Jaw & Chin Pivot — nested cleanly inside jawline at rest (zero seam!)
+  const jawPivot = new THREE.Group();
+  jawPivot.name = 'Jaw Pivot';
+  jawPivot.position.set(layout.jaw.pivot.x, layout.jaw.pivot.y, layout.jaw.pivot.z);
+  headVisual.add(jawPivot);
+
+  addMesh(
+    jawPivot,
+    createSculptedJawGeometry(),
+    mats.skinMat,
+    'Lower Jaw',
+    [0, 0, 0],
+    undefined,
+    [layout.jaw.widthScale, 1, 1],
+  );
+  // Subtle rounded chin tip anchor preserved under `Chin` node name
+  addMesh(
+    jawPivot,
+    new THREE.SphereGeometry(0.056, 14, 10),
+    mats.skinMat,
+    'Chin',
+    [layout.jaw.chinAnchor.x, layout.jaw.chinAnchor.y, layout.jaw.chinAnchor.z],
+    undefined,
+    [layout.jaw.chinScale.x, layout.jaw.chinScale.y, layout.jaw.chinScale.z],
+  );
+
+  // Teeth & Tongue tucked neatly behind lips (only revealed when mouth/jaw opens)
+  const upperTeeth = addMesh(
+    headVisual,
+    new THREE.CylinderGeometry(0.046, 0.044, 0.016, 14, 1, false, -Math.PI * 0.4, Math.PI * 0.8),
+    mats.teethMat,
+    'Upper Teeth',
+    [layout.mouth.upperTeethAnchor.x, layout.mouth.upperTeethAnchor.y, layout.mouth.upperTeethAnchor.z],
+  );
+  upperTeeth.visible = false;
+
+  const lowerTeeth = addMesh(
+    jawPivot,
+    new THREE.CylinderGeometry(0.043, 0.041, 0.015, 14, 1, false, -Math.PI * 0.38, Math.PI * 0.76),
+    mats.teethMat,
+    'Lower Teeth',
+    [layout.mouth.lowerTeethAnchor.x, layout.mouth.lowerTeethAnchor.y, layout.mouth.lowerTeethAnchor.z],
+  );
+  lowerTeeth.visible = false;
+
+  const tongue = addMesh(
+    jawPivot,
+    new THREE.SphereGeometry(0.03, 12, 10),
+    mats.tongueMat,
+    'Tongue',
+    [layout.mouth.tongueAnchor.x, layout.mouth.tongueAnchor.y, layout.mouth.tongueAnchor.z],
+    undefined,
+    [1.05, 0.38, 1.1],
+  );
+  tongue.visible = false;
+
+  // --- SEAMLESS EYES, SOLID CURVED EYELIDS, TAPERED LASHES, BROWS & CHEEKS ---
+  const upperLidGeo = createSolidEyelidGeometry(
+    layout.eyes.upperLidInnerR,
+    layout.eyes.upperLidOuterR,
+    true,
+  );
+  const lowerLidGeo = createSolidEyelidGeometry(
+    layout.eyes.lowerLidInnerR,
+    layout.eyes.lowerLidOuterR,
+    false,
+  );
+  const upperLashGeo = createTaperedLashArcGeometry(layout.eyes.upperLashR);
+
+  for (const side of [-1, 1] as const) {
+    const label = side > 0 ? 'Left' : 'Right';
+    const eyeCenter = side > 0 ? layout.eyes.leftCenter : layout.eyes.rightCenter;
+    const browAnchor = side > 0 ? layout.eyebrows.leftAnchor : layout.eyebrows.rightAnchor;
+    const cheekAnchor = side > 0 ? layout.cheeks.leftAnchor : layout.cheeks.rightAnchor;
+
+    const eyePivot = new THREE.Group();
+    eyePivot.name = `${label} EyePivot`;
+    eyePivot.position.set(eyeCenter.x, eyeCenter.y, eyeCenter.z);
+    headVisual.add(eyePivot);
+
+    // Spherical eyeball textured with crisp iris, pupil & catchlights (zero floating discs!)
+    const eyeball = addMesh(
+      eyePivot,
+      new THREE.SphereGeometry(layout.eyes.radius, 30, 22),
+      mats.eyeMat,
+      `${label} Eyeball`,
+      [0, 0, 0],
+      [0, -Math.PI / 2, 0],
+    );
+    eyeball.receiveShadow = false;
+
+    const upperLidPivot = new THREE.Group();
+    upperLidPivot.name = `${label} UpperEyelid`;
+    upperLidPivot.position.set(eyeCenter.x, eyeCenter.y, eyeCenter.z);
+    upperLidPivot.rotation.x = layout.eyes.upperLidRestRotX;
+    headVisual.add(upperLidPivot);
+
+    addMesh(upperLidPivot, upperLidGeo, mats.skinMat, `${label} UpperEyelidShell`, [0, 0, 0]);
+    addMesh(upperLidPivot, upperLashGeo, mats.lashMat, `${label} UpperLash`, [0, 0, 0]);
+
+    const lowerLidPivot = new THREE.Group();
+    lowerLidPivot.name = `${label} LowerEyelid`;
+    lowerLidPivot.position.set(eyeCenter.x, eyeCenter.y, eyeCenter.z);
+    lowerLidPivot.rotation.x = layout.eyes.lowerLidRestRotX;
+    headVisual.add(lowerLidPivot);
+
+    addMesh(lowerLidPivot, lowerLidGeo, mats.skinMat, `${label} LowerEyelidShell`, [0, 0, 0]);
+
+    const browMesh = addMesh(
+      headVisual,
+      createEyebrowGeometry(side),
+      mats.eyebrowMat,
+      `${label} Eyebrow`,
+      [browAnchor.x, browAnchor.y, browAnchor.z],
+    );
+    browMesh.rotation.order = 'ZYX';
+
+    // Subtle opaque cheek cushion tucked flush inside cheekbone contour (lifts gently on smile)
+    const cheek = addMesh(
+      headVisual,
+      new THREE.SphereGeometry(0.044, 14, 12),
+      mats.cheekMat,
+      `${label} Cheek`,
+      [cheekAnchor.x, cheekAnchor.y, cheekAnchor.z],
+      [0, side * layout.cheeks.rotY, 0],
+      [layout.cheeks.baseScale.x, layout.cheeks.baseScale.y, layout.cheeks.baseScale.z],
+    );
+    cheek.castShadow = false;
+  }
+
+  // Dark mouth cavity (only visible when mouth or jaw opens)
+  const cavity = addMesh(
+    headVisual,
+    new THREE.SphereGeometry(0.048, 14, 10),
+    mats.mouthCavityMat,
+    'Mouth Cavity',
+    [layout.mouth.cavityAnchor.x, layout.mouth.cavityAnchor.y, layout.mouth.cavityAnchor.z],
+    undefined,
+    [layout.mouth.cavityRestScale.x, layout.mouth.cavityRestScale.y, layout.mouth.cavityRestScale.z],
+  );
+  cavity.visible = false;
+
+  // Tapered morphable Upper Lip (Head Visual) & Lower Lip (Jaw Pivot)
+  const lipDict: Record<string, number> = {};
+  LIP_MORPH_NAMES.forEach((n, idx) => {
+    lipDict[n] = idx;
+  });
+
+  const upperLipMesh = addMesh(
+    headVisual,
+    createMorphableLipGeometry(true),
+    mats.lipMat,
+    'Upper Lip',
+    [layout.mouth.upperLipAnchor.x, layout.mouth.upperLipAnchor.y, layout.mouth.upperLipAnchor.z],
+    undefined,
+    [layout.mouth.widthScale, layout.mouth.upperLipThicknessScale, layout.mouth.upperLipThicknessScale],
+  );
+  upperLipMesh.morphTargetDictionary = { ...lipDict };
+  upperLipMesh.morphTargetInfluences = new Array(LIP_MORPH_NAMES.length).fill(0);
+
+  const lowerLipMesh = addMesh(
+    jawPivot,
+    createMorphableLipGeometry(false),
+    mats.lipMat,
+    'Lower Lip',
+    [layout.mouth.lowerLipAnchor.x, layout.mouth.lowerLipAnchor.y, layout.mouth.lowerLipAnchor.z],
+    undefined,
+    [layout.mouth.widthScale, layout.mouth.lowerLipThicknessScale, layout.mouth.lowerLipThicknessScale],
+  );
+  lowerLipMesh.morphTargetDictionary = { ...lipDict };
+  lowerLipMesh.morphTargetInfluences = new Array(LIP_MORPH_NAMES.length).fill(0);
+
+  for (const side of [-1, 1] as const) {
+    const label = side > 0 ? 'Left' : 'Right';
+    const cornerAnchor = side > 0 ? layout.mouth.cornerLeftAnchor : layout.mouth.cornerRightAnchor;
+    addMesh(
+      headVisual,
+      new THREE.SphereGeometry(0.0065, 10, 8),
+      mats.lipMat,
+      `${label} MouthCorner`,
+      [cornerAnchor.x, cornerAnchor.y, cornerAnchor.z],
+    );
+  }
+
+  // --- COHESIVE FITTED CARTOON HAIR (MOLDED TO `headRoundness`) ---
+  // Keep exact pre-V1.2 transforms at default head width/height (scale=1, offset=0).
+  const hairScaleX = layout.head.widthScale;
+  const hairScaleY = layout.head.heightScale;
+  const hairOffsetY = 0.155 * (1 - hairScaleY);
+
+  addMesh(
+    headVisual,
+    createFittedHairCapGeometry(hdR),
+    mats.hairMat,
+    'Hair Cap',
+    [0, hairOffsetY, 0],
+    undefined,
+    [hairScaleX, hairScaleY, 1],
+  );
+
+  const hairTuftGroup = new THREE.Group();
+  hairTuftGroup.name = 'Hair Tuft';
+  hairTuftGroup.position.set(0, hairOffsetY, 0);
+  hairTuftGroup.scale.set(hairScaleX, hairScaleY, 1);
+  headVisual.add(hairTuftGroup);
+
+  const hrS = 0.88 + 0.12 * hdR;
+  addMesh(
+    hairTuftGroup,
+    createHairLockGeometry(
+      [
+        new THREE.Vector3(-0.075 * hrS, 0.34, 0.135),
+        new THREE.Vector3(-0.015 * hrS, 0.345, 0.195),
+        new THREE.Vector3(0.058 * hrS, 0.308, 0.214),
+        new THREE.Vector3(0.095 * hrS, 0.278, 0.205),
+      ],
+      0.042,
+      0.012,
+    ),
+    mats.hairMat,
+    'Hair Bang Center',
+    [0, 0, 0],
+  );
+  addMesh(
+    hairTuftGroup,
+    createHairLockGeometry(
+      [
+        new THREE.Vector3(-0.095 * hrS, 0.33, 0.115),
+        new THREE.Vector3(-0.125 * hrS, 0.308, 0.175),
+        new THREE.Vector3(-0.115 * hrS, 0.27, 0.196),
+      ],
+      0.036,
+      0.012,
+    ),
+    mats.hairMat,
+    'Hair Bang Right',
+    [0, 0, 0],
+  );
+  addMesh(
+    hairTuftGroup,
+    createHairLockGeometry(
+      [
+        new THREE.Vector3(0.045 * hrS, 0.355, 0.12),
+        new THREE.Vector3(0.115 * hrS, 0.325, 0.175),
+        new THREE.Vector3(0.138 * hrS, 0.276, 0.184),
+      ],
+      0.034,
+      0.012,
+    ),
+    mats.hairMat,
+    'Hair Bang Left',
+    [0, 0, 0],
+  );
+  addMesh(
+    hairTuftGroup,
+    createHairLockGeometry(
+      [
+        new THREE.Vector3(-0.015 * hrS, 0.395, 0.04),
+        new THREE.Vector3(0.02 * hrS, 0.432, 0.085),
+        new THREE.Vector3(0.068 * hrS, 0.405, 0.125),
+      ],
+      0.034,
+      0.008,
+    ),
+    mats.hairMat,
+    'Hair Crown Wave',
+    [0, 0, 0],
+  );
+  for (const side of [-1, 1] as const) {
+    const label = side > 0 ? 'Left' : 'Right';
+    addMesh(
+      hairTuftGroup,
+      createHairLockGeometry(
+        [
+          new THREE.Vector3(side * 0.202 * hrS, 0.215, 0.056),
+          new THREE.Vector3(side * 0.208 * hrS, 0.168, 0.044),
+          new THREE.Vector3(side * 0.198 * hrS, 0.122, 0.036),
+        ],
+        0.02,
+        0.008,
+      ),
+      mats.hairMat,
+      `${label} Sideburn`,
+      [0, 0, 0],
+    );
+  }
+
+  if (objectId) {
+    tagRecursive(headVisual, objectId);
+  }
+}
+
+export interface RebuildHumanoidHeadResult {
+  rebuilt: boolean;
+  disposedGeometries: number;
+  layout: ResolvedFaceLayout | null;
+}
+
+/**
+ * Safely rebuilds ONLY the contents under `Head Visual Root` for an existing
+ * procedural humanoid rig. Never touches body, hands, feet, skeleton, bone
+ * transforms, materials, HDQS shader patches, or depth materials.
+ * Disposes only replaced head geometries (deduplicated) and updates the
+ * shared eyeball texture in-place when iris radii change.
+ */
+export function rebuildHumanoidHead(
+  root: THREE.Object3D,
+  options?: { face?: CharacterFace | null; objectId?: string },
+): RebuildHumanoidHeadResult {
+  const headVisual = root.userData.headVisual as THREE.Group | undefined;
+  const mats = root.userData.headLocalMaterials as HumanoidHeadLocalMaterials | undefined;
+  const props = root.userData.proportions as CharacterProportions | undefined;
+  if (!headVisual || !mats || !props) {
+    return { rebuilt: false, disposedGeometries: 0, layout: null };
+  }
+
+  const sanitizedFace = sanitizeCharacterFace(options?.face);
+  const nextLayout = resolveFaceLayout(sanitizedFace, props.headRoundness);
+
+  // Deduplicate and dispose ONLY geometries owned by the previous head visual subtree
+  const seenGeometries = new Set<THREE.BufferGeometry>();
+  headVisual.traverse((node) => {
+    if ((node as THREE.Mesh).isMesh || (node as THREE.LineSegments).isLineSegments) {
+      const geo = (node as THREE.Mesh).geometry;
+      if (geo && !seenGeometries.has(geo)) {
+        seenGeometries.add(geo);
+        geo.dispose();
+      }
+    }
+  });
+  headVisual.clear();
+
+  // Update eyeball texture in-place ONLY when iris angular radii actually changed
+  const nextIrisParams: EyeballIrisParams = {
+    irisRadius: nextLayout.eyes.irisRadius,
+    limbalInnerRadius: nextLayout.eyes.limbalInnerRadius,
+    pupilRadius: nextLayout.eyes.pupilRadius,
+  };
+  const prevIrisParams = root.userData.appliedIrisParams as EyeballIrisParams | undefined;
+  if (!irisParamsEqual(prevIrisParams, nextIrisParams)) {
+    const appliedApp = root.userData.appliedAppearance as CharacterAppearance | undefined;
+    updateEyeballTexture(
+      mats.eyeballTexture,
+      appliedApp?.irisColor ?? DEFAULT_CHARACTER_APPEARANCE.irisColor,
+      nextIrisParams,
+    );
+  }
+
+  const objectId = options?.objectId ?? (root.userData.studioObjectId as string | undefined) ?? '';
+  populateHeadVisual(headVisual, nextLayout, mats, objectId);
+
+  root.userData.faceLayout = nextLayout;
+  root.userData.face = sanitizedFace;
+  root.userData.appliedIrisParams = nextIrisParams;
+  root.updateMatrixWorld(true);
+
+  return {
+    rebuilt: true,
+    disposedGeometries: seenGeometries.size,
+    layout: nextLayout,
+  };
+}
+
 export function createRiggedSampleHumanoid(
   objectId: string,
   jacketColor = DEFAULT_CHARACTER_APPEARANCE.jacketColor,
   proportions?: CharacterProportions,
   appearance?: CharacterAppearance,
+  face?: CharacterFace,
 ): THREE.Group {
   const p = cloneCharacterProportions(proportions);
   const app = resolveCharacterAppearance(appearance, jacketColor);
+  const sanitizedFace = sanitizeCharacterFace(face);
+  const faceLayout = resolveFaceLayout(sanitizedFace, p.headRoundness);
+  const initialIrisParams: EyeballIrisParams = {
+    irisRadius: faceLayout.eyes.irisRadius,
+    limbalInnerRadius: faceLayout.eyes.limbalInnerRadius,
+    pupilRadius: faceLayout.eyes.pupilRadius,
+  };
   const h = p.bodyHeight;
   const legL = p.legLength * h;
   const armL = p.armLength * h;
@@ -1008,7 +1441,6 @@ export function createRiggedSampleHumanoid(
   const chS = p.chestSize;
   const hiW = p.hipWidth;
   const hdS = p.headScale;
-  const hdR = p.headRoundness;
   const haS = p.handSize;
   const ftS = p.footSize;
 
@@ -1096,7 +1528,7 @@ export function createRiggedSampleHumanoid(
     applyHybridDqsToMaterial(m, DEFAULT_HYBRID_DQS_BLEND);
   }
 
-  const eyeballTex = createEyeballTexture(app.irisColor);
+  const eyeballTex = createEyeballTexture(app.irisColor, initialIrisParams);
   const eyeMat = new THREE.MeshPhysicalMaterial({
     color: '#ffffff',
     map: eyeballTex,
@@ -1190,275 +1622,27 @@ export function createRiggedSampleHumanoid(
   headVisual.scale.setScalar(hdS);
   head.add(headVisual);
 
-  // --- UNIFIED V0.6 SDF ORGANIC SCULPTED HEAD (Integrated Cranium, Cheekbones, Nose, Ears & Eye Sockets) ---
-  addMesh(
-    headVisual,
-    createOrganicSculptedHeadGeometry(hdR),
+  const headLocalMaterials: HumanoidHeadLocalMaterials = {
     headSkinMat,
-    'Cranium',
-    [0, 0, 0],
-  );
-
-  // Articulated sculpted Jaw & Chin Pivot — nested cleanly inside jawline at rest (zero seam!)
-  const jawPivot = new THREE.Group();
-  jawPivot.name = 'Jaw Pivot';
-  jawPivot.position.set(0, 0.068, 0.02);
-  headVisual.add(jawPivot);
-
-  addMesh(
-    jawPivot,
-    createSculptedJawGeometry(),
     skinMat,
-    'Lower Jaw',
-    [0, 0, 0],
-  );
-  // Subtle rounded chin tip anchor preserved under `Chin` node name
-  addMesh(
-    jawPivot,
-    new THREE.SphereGeometry(0.056, 14, 10),
-    skinMat,
-    'Chin',
-    [0, -0.072, 0.082],
-    undefined,
-    [1.14, 0.72, 0.72],
-  );
-
-  // Teeth & Tongue tucked neatly behind lips (only revealed when mouth/jaw opens)
-  const upperTeeth = addMesh(
-    headVisual,
-    new THREE.CylinderGeometry(0.046, 0.044, 0.016, 14, 1, false, -Math.PI * 0.4, Math.PI * 0.8),
-    teethMat,
-    'Upper Teeth',
-    [0, 0.061, 0.156],
-  );
-  upperTeeth.visible = false;
-
-  const lowerTeeth = addMesh(
-    jawPivot,
-    new THREE.CylinderGeometry(0.043, 0.041, 0.015, 14, 1, false, -Math.PI * 0.38, Math.PI * 0.76),
-    teethMat,
-    'Lower Teeth',
-    [0, -0.016, 0.132],
-  );
-  lowerTeeth.visible = false;
-
-  const tongue = addMesh(
-    jawPivot,
-    new THREE.SphereGeometry(0.03, 12, 10),
-    tongueMat,
-    'Tongue',
-    [0, -0.018, 0.136],
-    undefined,
-    [1.05, 0.38, 1.1],
-  );
-  tongue.visible = false;
-
-  // --- SEAMLESS EYES, SOLID CURVED EYELIDS, TAPERED LASHES, BROWS & CHEEKS ---
-  const upperLidGeo = createSolidEyelidGeometry(EYE_RADIUS + 0.001, EYE_RADIUS + 0.0038, true);
-  const lowerLidGeo = createSolidEyelidGeometry(EYE_RADIUS + 0.0008, EYE_RADIUS + 0.0031, false);
-  const upperLashGeo = createTaperedLashArcGeometry(EYE_RADIUS + 0.0044);
-
-  for (const side of [-1, 1] as const) {
-    const label = side > 0 ? 'Left' : 'Right';
-    const eyeCenter: [number, number, number] = [side * EYE_POS_X, EYE_POS_Y, EYE_POS_Z];
-
-    const eyePivot = new THREE.Group();
-    eyePivot.name = `${label} EyePivot`;
-    eyePivot.position.set(eyeCenter[0], eyeCenter[1], eyeCenter[2]);
-    headVisual.add(eyePivot);
-
-    // Spherical eyeball textured with crisp iris, pupil & catchlights (zero floating discs!)
-    const eyeball = addMesh(
-      eyePivot,
-      new THREE.SphereGeometry(EYE_RADIUS, 30, 22),
-      eyeMat,
-      `${label} Eyeball`,
-      [0, 0, 0],
-      [0, -Math.PI / 2, 0],
-    );
-    eyeball.receiveShadow = false;
-
-    const upperLidPivot = new THREE.Group();
-    upperLidPivot.name = `${label} UpperEyelid`;
-    upperLidPivot.position.set(eyeCenter[0], eyeCenter[1], eyeCenter[2]);
-    upperLidPivot.rotation.x = UPPER_LID_REST_ROT_X;
-    headVisual.add(upperLidPivot);
-
-    addMesh(upperLidPivot, upperLidGeo, skinMat, `${label} UpperEyelidShell`, [0, 0, 0]);
-    addMesh(upperLidPivot, upperLashGeo, lashMat, `${label} UpperLash`, [0, 0, 0]);
-
-    const lowerLidPivot = new THREE.Group();
-    lowerLidPivot.name = `${label} LowerEyelid`;
-    lowerLidPivot.position.set(eyeCenter[0], eyeCenter[1], eyeCenter[2]);
-    lowerLidPivot.rotation.x = LOWER_LID_REST_ROT_X;
-    headVisual.add(lowerLidPivot);
-
-    addMesh(lowerLidPivot, lowerLidGeo, skinMat, `${label} LowerEyelidShell`, [0, 0, 0]);
-
-    const browMesh = addMesh(
-      headVisual,
-      createEyebrowGeometry(side),
-      eyebrowMat,
-      `${label} Eyebrow`,
-      [side * 0.086, 0.236, 0.194],
-    );
-    browMesh.rotation.order = 'ZYX';
-
-    // Subtle opaque cheek cushion tucked flush inside cheekbone contour (lifts gently on smile)
-    const cheek = addMesh(
-      headVisual,
-      new THREE.SphereGeometry(0.044, 14, 12),
-      cheekMat,
-      `${label} Cheek`,
-      [side * 0.122, 0.105, 0.156],
-      [0, side * 0.45, 0],
-      [1.06, 0.72, 0.42],
-    );
-    cheek.castShadow = false;
-  }
-
-  // Dark mouth cavity (only visible when mouth or jaw opens)
-  const cavity = addMesh(
-    headVisual,
-    new THREE.SphereGeometry(0.048, 14, 10),
+    hairMat,
+    eyebrowMat,
+    eyeMat,
+    eyeballTexture: eyeballTex,
+    lipMat,
     mouthCavityMat,
-    'Mouth Cavity',
-    [0, 0.056, 0.172],
-    undefined,
-    [1.1, 0.08, 0.56],
-  );
-  cavity.visible = false;
+    teethMat,
+    tongueMat,
+    cheekMat,
+    lashMat,
+  };
+  root.userData.headVisual = headVisual;
+  root.userData.headLocalMaterials = headLocalMaterials;
+  root.userData.faceLayout = faceLayout;
+  root.userData.face = sanitizedFace;
+  root.userData.appliedIrisParams = initialIrisParams;
 
-  // Tapered morphable Upper Lip (Head Visual) & Lower Lip (Jaw Pivot)
-  const lipDict: Record<string, number> = {};
-  LIP_MORPH_NAMES.forEach((n, idx) => {
-    lipDict[n] = idx;
-  });
-
-  const upperLipMesh = addMesh(
-    headVisual,
-    createMorphableLipGeometry(true),
-    lipMat,
-    'Upper Lip',
-    [0, 0.059, 0.205],
-  );
-  upperLipMesh.morphTargetDictionary = { ...lipDict };
-  upperLipMesh.morphTargetInfluences = new Array(LIP_MORPH_NAMES.length).fill(0);
-
-  const lowerLipMesh = addMesh(
-    jawPivot,
-    createMorphableLipGeometry(false),
-    lipMat,
-    'Lower Lip',
-    [0, -0.011, 0.184],
-  );
-  lowerLipMesh.morphTargetDictionary = { ...lipDict };
-  lowerLipMesh.morphTargetInfluences = new Array(LIP_MORPH_NAMES.length).fill(0);
-
-  for (const side of [-1, 1] as const) {
-    const label = side > 0 ? 'Left' : 'Right';
-    addMesh(
-      headVisual,
-      new THREE.SphereGeometry(0.0065, 10, 8),
-      lipMat,
-      `${label} MouthCorner`,
-      [side * 0.056, 0.058, 0.19],
-    );
-  }
-
-  // --- COHESIVE FITTED CARTOON HAIR (MOLDED TO `headRoundness`) ---
-  addMesh(
-    headVisual,
-    createFittedHairCapGeometry(hdR),
-    hairMat,
-    'Hair Cap',
-    [0, 0, 0],
-  );
-
-  const hairTuftGroup = new THREE.Group();
-  hairTuftGroup.name = 'Hair Tuft';
-  headVisual.add(hairTuftGroup);
-
-  const hrS = 0.88 + 0.12 * hdR;
-  addMesh(
-    hairTuftGroup,
-    createHairLockGeometry(
-      [
-        new THREE.Vector3(-0.075 * hrS, 0.34, 0.135),
-        new THREE.Vector3(-0.015 * hrS, 0.345, 0.195),
-        new THREE.Vector3(0.058 * hrS, 0.308, 0.214),
-        new THREE.Vector3(0.095 * hrS, 0.278, 0.205),
-      ],
-      0.042,
-      0.012,
-    ),
-    hairMat,
-    'Hair Bang Center',
-    [0, 0, 0],
-  );
-  addMesh(
-    hairTuftGroup,
-    createHairLockGeometry(
-      [
-        new THREE.Vector3(-0.095 * hrS, 0.33, 0.115),
-        new THREE.Vector3(-0.125 * hrS, 0.308, 0.175),
-        new THREE.Vector3(-0.115 * hrS, 0.27, 0.196),
-      ],
-      0.036,
-      0.012,
-    ),
-    hairMat,
-    'Hair Bang Right',
-    [0, 0, 0],
-  );
-  addMesh(
-    hairTuftGroup,
-    createHairLockGeometry(
-      [
-        new THREE.Vector3(0.045 * hrS, 0.355, 0.12),
-        new THREE.Vector3(0.115 * hrS, 0.325, 0.175),
-        new THREE.Vector3(0.138 * hrS, 0.276, 0.184),
-      ],
-      0.034,
-      0.012,
-    ),
-    hairMat,
-    'Hair Bang Left',
-    [0, 0, 0],
-  );
-  addMesh(
-    hairTuftGroup,
-    createHairLockGeometry(
-      [
-        new THREE.Vector3(-0.015 * hrS, 0.395, 0.04),
-        new THREE.Vector3(0.02 * hrS, 0.432, 0.085),
-        new THREE.Vector3(0.068 * hrS, 0.405, 0.125),
-      ],
-      0.034,
-      0.008,
-    ),
-    hairMat,
-    'Hair Crown Wave',
-    [0, 0, 0],
-  );
-  for (const side of [-1, 1] as const) {
-    const label = side > 0 ? 'Left' : 'Right';
-    addMesh(
-      hairTuftGroup,
-      createHairLockGeometry(
-        [
-          new THREE.Vector3(side * 0.202 * hrS, 0.215, 0.056),
-          new THREE.Vector3(side * 0.208 * hrS, 0.168, 0.044),
-          new THREE.Vector3(side * 0.198 * hrS, 0.122, 0.036),
-        ],
-        0.02,
-        0.008,
-      ),
-      hairMat,
-      `${label} Sideburn`,
-      [0, 0, 0],
-    );
-  }
+  populateHeadVisual(headVisual, faceLayout, headLocalMaterials, objectId);
 
   // --- BUILD ARMS + ARTICULATED FINGER BONES (20 finger bones, NO primitive phalanx/palm/wrist meshes) ---
   const buildFinger = (

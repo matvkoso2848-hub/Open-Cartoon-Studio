@@ -30,6 +30,7 @@ import {
   createSampleHumanoid,
   createStudioFloorTexture,
   disposeObjectSubtree,
+  rebuildHumanoidHead,
 } from './proceduralAssets';
 import { parseGltfBuffer } from './gltfManager';
 import {
@@ -44,6 +45,7 @@ import {
 } from './rigInspector';
 import { areProportionsEqual } from './characterProportions';
 import { areAppearancesEqual } from './characterAppearance';
+import { ResolvedFaceLayout, areFacesEqual } from './characterFace';
 import {
   ArmClearanceReport,
   diagnoseArmTorsoClearance,
@@ -1164,6 +1166,10 @@ export class SceneController {
         { x: _headWorldPos.x, y: _headWorldPos.y, z: _headWorldPos.z },
         _headWorldQuat,
         gaze.target,
+        {
+          layout: entry.root.userData.faceLayout as ResolvedFaceLayout | undefined,
+          headScale: entry.data.proportions?.headScale ?? 1,
+        },
       );
       resolvedFace = composeFinalFacePose({
         basePose: baseFace ?? createDefaultFacePose(),
@@ -1423,6 +1429,7 @@ export class SceneController {
         const prevGaze = existing.data.gazeTarget;
         const prevProportions = existing.data.proportions;
         const prevAppearance = existing.data.appearance;
+        const prevFaceStruct = existing.data.face;
         const prevPhysics = existing.data.physicsConfig;
         const prevSecondary = existing.data.secondaryMotionConfig;
 
@@ -1462,6 +1469,7 @@ export class SceneController {
             objData.color,
             objData.proportions,
             objData.appearance,
+            objData.face,
           );
           this.mountEntry(objData, rebuiltRoot, []);
           const mounted = this.entries.get(objData.id);
@@ -1501,6 +1509,32 @@ export class SceneController {
             !areAppearancesEqual(prevAppearance, objData.appearance)
           ) {
             applyHumanoidAppearance(existing.root, objData.appearance, objData.color);
+          }
+          if (!areFacesEqual(prevFaceStruct, objData.face)) {
+            const rebuildRes = rebuildHumanoidHead(existing.root, {
+              face: objData.face,
+              objectId: objData.id,
+            });
+            if (rebuildRes.rebuilt) {
+              invalidateCharacterPhysicsProfile(existing.root);
+              invalidateSecondaryMotionProfile(existing.root);
+              invalidateCharacterEvaluationCache(existing.evalCache);
+              if (existing.rig) {
+                existing.physicsProfile = getCharacterPhysicsProfile(existing.root, existing.rig);
+                existing.secondaryProfile = getSecondaryMotionProfile(existing.root, existing.rig);
+                if (existing.physicsOverlay) {
+                  existing.physicsOverlay.setProfile(existing.physicsProfile);
+                }
+              } else {
+                existing.physicsProfile = null;
+                existing.secondaryProfile = null;
+              }
+              this.applyEntryFaceAndMorphs(
+                existing,
+                existing.lastAnimatedFacePose,
+                existing.lastAnimatedMorphWeights,
+              );
+            }
           }
         } else if (prevColor !== objData.color && objData.kind !== 'gltf') {
           applyObjectTint(existing.root, objData.color);
@@ -1622,6 +1656,7 @@ export class SceneController {
               objData.color,
               objData.proportions,
               objData.appearance,
+              objData.face,
             )
           : createPrimitiveProp(objData.id, objData.kind, objData.color);
 
